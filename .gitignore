@@ -1,0 +1,4 @@
+/target/
+/.egressdeck-agent/
+/egressdeck.sqlite
+/egressdeck.sqlite-*
