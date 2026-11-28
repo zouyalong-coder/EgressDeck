@@ -8,7 +8,7 @@
 cargo build --release --locked
 ```
 
-将 `target/release/egressdeck` 放到 S、A、C 的 `PATH`。在 A 和 C 上分别安装 [GOST v3.3.3 或更新的 v3 稳定版](https://github.com/go-gost/gost/releases)，或准备符合下方接口的代理适配器。GOST 可以通过 `--gost /path/to/gost` 指定。S 只需要 EgressDeck。
+将 `target/release/egressdeck` 放到 S、A 和使用 CLI 的 C 的 `PATH`。A 的 agent 和 C 的 `client proxy`、`client probe` 命令需要 [GOST v3.3.3 或更新的 v3 稳定版](https://github.com/go-gost/gost/releases)，也可以使用符合下方接口的代理适配器。GOST 可以通过 `--gost /path/to/gost` 指定。S 只需要 EgressDeck。
 
 ## 启动管理服务和节点
 
@@ -65,6 +65,32 @@ egressdeck server revoke-token    # 通过 EGRESSDECK_REVOKE_TOKEN 提供要撤�
 ```
 
 吊销节点会立即停止发现和签发。A 收到下次心跳响应后拒绝该节点的新代理认证。吊销调用方令牌会使其后续查询或签发请求失败，已签出的短期代理凭证仍按各自的到期时间失效。
+
+## Python SDK
+
+在仓库根目录安装 SDK，需要 Python 3.10 或更新版本。Python 调用方直接和 S、A 通信，只需安装 SDK 及其 Python 依赖。
+
+```sh
+python -m pip install .
+```
+
+沿用 CLI 的 `EGRESSDECK_SERVER`、`EGRESSDECK_LIST_TOKEN`、`EGRESSDECK_ISSUE_TOKEN` 和可选的 `EGRESSDECK_CA`。下面的示例选中 `east` 节点，并通过它请求团队提供的 HTTPS 检查地址。
+
+```python
+from egressdeck import Client
+
+with Client.from_env() as pool:
+    node = next((node for node in pool.list_nodes() if node.id == "east"), None)
+    if node is None:
+        raise RuntimeError("east 节点当前不可用")
+
+    with pool.http_client(node) as http:
+        response = http.get("https://health.example.com/ip")
+        response.raise_for_status()
+        print(response.text)
+```
+
+`http_client()` 返回同步 HTTPX 客户端。它使用 S 提供的证书校验 A，并把目标域名交给 A 解析。目标 HTTPS 服务使用私有 CA 时，可以向 `http_client()` 传入 `target_ca`。`http_client()` 默认申请一组短期凭证，也可以用 `issue_grant(node.id)` 单独申请后传入 `grant`。凭证到期后，创建新的 HTTP 客户端即可申请新凭证。
 
 ## 用 HTTPS API 集成
 

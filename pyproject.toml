@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "egressdeck"
+version = "0.1.0"
+description = "Python client for EgressDeck egress proxy pools"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "httpx>=0.28,<0.29",
+    "httpx-socks>=0.13.1,<0.14",
+    "python-socks>=2.4.3,<4",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
