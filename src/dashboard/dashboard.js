@@ -189,7 +189,7 @@ setGuideText("access-env", [
 
 function renderAccessGuide() {
   const selector = element("access-node");
-  const nodes = snapshot.nodes.filter((node) => node.status === "ready");
+  const nodes = snapshot.nodes.filter((node) => node.client_address);
   if (selector.options.length !== nodes.length ||
       nodes.some((node, index) => selector.options[index].value !== node.id)) {
     const selected = selector.value;
@@ -204,9 +204,9 @@ function renderAccessGuide() {
   element("access-methods").hidden = !node;
   if (!node) return;
 
-  const privateOnly = node.exposure?.public_active === false;
-  setGuideText("access-endpoint", "代理入口 " + node.address +
-    (privateOnly ? "（内网，调用方需能访问该地址）" : ""));
+  const privateEntry = node.client_address !== node.address || node.exposure?.public_active === false;
+  setGuideText("access-endpoint", "代理入口 " + node.client_address +
+    (privateEntry ? "（内网入口）" : ""));
   const nodeId = shellQuote(node.id);
   setGuideText("access-cli", [
     "egressdeck client list",

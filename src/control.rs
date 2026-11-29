@@ -4,17 +4,18 @@ use crate::protocol::{
     INVITE_SECONDS, Node, OFFLINE_SECONDS, PROTOCOL, endpoint_host, issue_grant, now,
     random_secret, secret_hash, valid_secret,
 };
-use crate::runtime::{create_db, open_db};
+use crate::runtime::{create_db, open_db, private_ip};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path as AxumPath, State},
+    extract::{ConnectInfo, Path as AxumPath, State},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use ipnet::IpNet;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params, params};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,7 +28,24 @@ use tokio::task;
 #[derive(Clone)]
 struct AppState {
     db: Arc<PathBuf>,
+    private_client_cidrs: Arc<[IpNet]>,
 }
+
+impl AppState {
+    fn is_private_client(&self, peer: SocketAddr) -> bool {
+        let ip = peer.ip().to_canonical();
+        self.private_client_cidrs
+            .iter()
+            .any(|network| network.contains(&ip))
+    }
+}
+
+const CLIENT_ADDRESS: &str =
+    "CASE WHEN :inside AND COALESCE(private_ready, public_active=0) AND private_endpoint IS NOT NULL
+          THEN private_endpoint
+          WHEN private_endpoint IS NULL THEN address
+          WHEN public_enabled=1 AND public_active=1 THEN public_endpoint
+     END";
 
 #[derive(Serialize)]
 struct ApiError {
@@ -65,7 +83,8 @@ fn initialize_db(path: &Path) -> Result<Connection> {
            public_endpoint TEXT,
            private_endpoint TEXT,
            public_enabled INTEGER NOT NULL DEFAULT 1,
-           public_active INTEGER
+           public_active INTEGER,
+           private_ready INTEGER
          );
          CREATE TABLE IF NOT EXISTS clients (
            token_hash TEXT PRIMARY KEY,
@@ -108,6 +127,10 @@ fn initialize_db(path: &Path) -> Result<Connection> {
         (
             "public_active",
             "ALTER TABLE nodes ADD COLUMN public_active INTEGER",
+        ),
+        (
+            "private_ready",
+            "ALTER TABLE nodes ADD COLUMN private_ready INTEGER",
         ),
     ] {
         if !columns.iter().any(|known| known == column) {
@@ -326,7 +349,8 @@ async fn enroll(
              revoked=0, heartbeat_count=0, connection_stats=NULL,
              public_enabled=CASE WHEN nodes.private_endpoint IS NOT NULL AND excluded.private_endpoint IS NOT NULL
                  THEN nodes.public_enabled ELSE 1 END,
-             public_endpoint=excluded.public_endpoint, private_endpoint=excluded.private_endpoint, public_active=NULL
+             public_endpoint=excluded.public_endpoint, private_endpoint=excluded.private_endpoint,
+             public_active=NULL, private_ready=NULL
              WHERE nodes.revoked=1",
             params![node_id, node_token_hash, req.signing_key, req.address, req.certificate_pem, now(), req.private_address],
         )?;
@@ -448,9 +472,10 @@ async fn heartbeat(
              address=CASE WHEN private_endpoint IS NOT NULL AND ?2=1 THEN public_endpoint
                           WHEN private_endpoint IS NOT NULL AND ?2=0 THEN private_endpoint ELSE address END,
              ready=CASE WHEN private_endpoint IS NULL OR public_enabled=?2 THEN ?3 ELSE 0 END,
-             public_active=CASE WHEN private_endpoint IS NOT NULL AND ?3 THEN ?2 ELSE NULL END
+             public_active=CASE WHEN private_endpoint IS NOT NULL AND ?3 THEN ?2 ELSE NULL END,
+             private_ready=CASE WHEN private_endpoint IS NOT NULL AND ?3 THEN ?6 END
              WHERE id=?5",
-            params![now(), body.public_active, body.ready, stats, node_id],
+            params![now(), body.public_active, body.ready, stats, node_id, body.private_ready],
         )?;
         tx.commit()?;
         Ok(Some(enabled))
@@ -480,6 +505,7 @@ enum NodeStatus {
 struct MonitoredNode {
     id: String,
     address: String,
+    client_address: Option<String>,
     public_ip: Option<String>,
     private_ip: Option<String>,
     status: NodeStatus,
@@ -504,10 +530,15 @@ struct NodeSnapshot {
     nodes: Vec<MonitoredNode>,
 }
 
-async fn monitor_nodes(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+async fn monitor_nodes(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response<Body> {
     let Some(token) = bearer(&headers).map(str::to_owned) else {
         return response(StatusCode::UNAUTHORIZED, "missing monitor credential");
     };
+    let inside = state.is_private_client(peer);
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
@@ -516,11 +547,12 @@ async fn monitor_nodes(State(state): State<AppState>, headers: HeaderMap) -> Res
             return Ok(None);
         }
         let server_time = now();
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare(&format!(
             "SELECT id,address,ready,last_seen,revoked,heartbeat_count,connection_stats,public_ip,private_ip,
-                    CASE WHEN private_endpoint IS NOT NULL THEN public_enabled END,public_active FROM nodes ORDER BY id",
-        )?;
-        let mut rows = stmt.query([])?;
+                    CASE WHEN private_endpoint IS NOT NULL THEN public_enabled END,public_active,
+                    {CLIENT_ADDRESS} FROM nodes ORDER BY id",
+        ))?;
+        let mut rows = stmt.query(named_params! {":inside": inside})?;
         let mut nodes = Vec::new();
         while let Some(row) = rows.next()? {
             let last_seen_at: i64 = row.get(3)?;
@@ -550,6 +582,7 @@ async fn monitor_nodes(State(state): State<AppState>, headers: HeaderMap) -> Res
             nodes.push(MonitoredNode {
                 id: row.get(0)?,
                 address: row.get(1)?,
+                client_address: if matches!(status, NodeStatus::Ready) { row.get(11)? } else { None },
                 public_ip: row.get(7)?,
                 private_ip: row.get(8)?,
                 status,
@@ -611,23 +644,44 @@ async fn set_exposure(
     }
 }
 
-async fn list_nodes(State(state): State<AppState>, headers: HeaderMap) -> Response<Body> {
+async fn list_nodes(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response<Body> {
     let Some(token) = bearer(&headers).map(str::to_owned) else {
         return response(StatusCode::UNAUTHORIZED, "missing client credential");
     };
+    let inside = state.is_private_client(peer);
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
-        if !authorize_client(&tx, &token, "list")? { return Ok(None); }
-        let mut stmt = tx.prepare("SELECT id,address,certificate_pem FROM nodes WHERE revoked=0 AND ready=1 AND last_seen>=?1 ORDER BY id")?;
-        let rows = stmt.query_map([now() - OFFLINE_SECONDS], |row| Ok(Node {
-            id: row.get(0)?, address: row.get(1)?, protocol: PROTOCOL.to_string(), certificate_pem: row.get(2)?,
-        }))?;
+        if !authorize_client(&tx, &token, "list")? {
+            return Ok(None);
+        }
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id,client_address,certificate_pem FROM (
+                SELECT id,{CLIENT_ADDRESS} AS client_address,certificate_pem FROM nodes
+                WHERE revoked=0 AND ready=1 AND last_seen>=:min_seen
+             ) WHERE client_address IS NOT NULL ORDER BY id",
+        ))?;
+        let rows = stmt.query_map(
+            named_params! {":inside": inside, ":min_seen": now() - OFFLINE_SECONDS},
+            |row| {
+                Ok(Node {
+                    id: row.get(0)?,
+                    address: row.get(1)?,
+                    protocol: PROTOCOL.to_string(),
+                    certificate_pem: row.get(2)?,
+                })
+            },
+        )?;
         let nodes = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
         tx.commit()?;
         Ok(Some(nodes))
-    }).await;
+    })
+    .await;
     match result {
         Ok(None) => response(StatusCode::FORBIDDEN, "invalid client credential"),
         Ok(Some(nodes)) => Json(nodes).into_response(),
@@ -637,12 +691,14 @@ async fn list_nodes(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 async fn grant(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     AxumPath(node_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response<Body> {
     let Some(token) = bearer(&headers).map(str::to_owned) else {
         return response(StatusCode::UNAUTHORIZED, "missing client credential");
     };
+    let inside = state.is_private_client(peer);
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
@@ -650,8 +706,10 @@ async fn grant(
             return Ok(None);
         }
         let node: Option<String> = tx.query_row(
-            "SELECT signing_key FROM nodes WHERE id=?1 AND revoked=0 AND ready=1 AND last_seen>=?2",
-            params![node_id, now() - OFFLINE_SECONDS],
+            &format!("SELECT signing_key FROM nodes
+                      WHERE id=:id AND revoked=0 AND ready=1 AND last_seen>=:min_seen
+                        AND ({CLIENT_ADDRESS}) IS NOT NULL"),
+            named_params! {":id": node_id, ":inside": inside, ":min_seen": now() - OFFLINE_SECONDS},
             |row| row.get(0),
         ).optional()?;
         let Some(signing_key) = node else {
@@ -670,9 +728,22 @@ async fn grant(
     }
 }
 
-pub async fn serve(db: &Path, listen: SocketAddr, cert: &Path, key: &Path) -> Result<()> {
+pub async fn serve(
+    db: &Path,
+    listen: SocketAddr,
+    cert: &Path,
+    key: &Path,
+    private_client_cidrs: Vec<IpNet>,
+) -> Result<()> {
+    ensure!(
+        private_client_cidrs
+            .iter()
+            .all(|net| private_ip(net.network()) && private_ip(net.broadcast())),
+        "private client CIDRs must be within RFC 1918 or IPv6 unique-local space"
+    );
     let state = AppState {
         db: Arc::new(db.to_path_buf()),
+        private_client_cidrs: private_client_cidrs.into(),
     };
     let _ = initialize_db(db)?;
     let dashboard = Router::new()
@@ -701,7 +772,7 @@ pub async fn serve(db: &Path, listen: SocketAddr, cert: &Path, key: &Path) -> Re
             )
         })?;
     axum_server::bind_rustls(listen, tls)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await?;
     Ok(())
 }
@@ -711,12 +782,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn public_toggle_waits_for_the_agent_and_keeps_discovery_private() {
+    async fn discovery_and_grants_follow_the_tcp_peer_and_active_listeners() {
         let db = tempfile::NamedTempFile::new().unwrap();
         let invitation = invite(db.path(), "edge").unwrap();
         let monitor = create_client_token(db.path(), "monitor").unwrap();
         let manage = create_client_token(db.path(), "manage").unwrap();
         let list = create_client_token(db.path(), "list").unwrap();
+        let issue = create_client_token(db.path(), "issue").unwrap();
         let node_token = random_secret();
         let signing_key = random_secret();
         let cert =
@@ -724,6 +796,7 @@ mod tests {
                 .unwrap();
         let state = AppState {
             db: Arc::new(db.path().into()),
+            private_client_cidrs: vec!["172.22.160.0/20".parse().unwrap()].into(),
         };
         let enrollment = || EnrollRequest {
             node_token: node_token.clone(),
@@ -742,7 +815,7 @@ mod tests {
             .status(),
             StatusCode::OK,
         );
-        let report = |public_active| {
+        let report = |public_active, private_ready| {
             heartbeat(
                 State(state.clone()),
                 AxumPath("edge".into()),
@@ -750,6 +823,7 @@ mod tests {
                 Json(HeartbeatRequest {
                     ready: true,
                     public_active: Some(public_active),
+                    private_ready,
                     connections: Some(ConnectionStats {
                         sampled_at: now(),
                         current: 0,
@@ -761,7 +835,43 @@ mod tests {
                 }),
             )
         };
-        assert_eq!(report(true).await.headers()[EXPOSURE_HEADER], "1");
+        let inside = ConnectInfo("[::ffff:172.22.164.14]:40000".parse().unwrap());
+        let outside = ConnectInfo("198.51.100.15:40000".parse().unwrap());
+        let untrusted_private = ConnectInfo("10.206.0.6:40000".parse().unwrap());
+        let mut forwarded = credentials(&list);
+        forwarded.insert("x-forwarded-for", "172.22.164.14".parse().unwrap());
+        let listed = |peer, headers| {
+            let state = state.clone();
+            async move {
+                let response = list_nodes(State(state), peer, headers).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Vec<Node>>(&body).unwrap()
+            }
+        };
+        assert_eq!(report(true, None).await.headers()[EXPOSURE_HEADER], "1");
+        assert_eq!(
+            listed(inside, credentials(&list)).await[0].address,
+            "edge.example:8444"
+        );
+        assert_eq!(
+            report(true, Some(true)).await.headers()[EXPOSURE_HEADER],
+            "1"
+        );
+        assert_eq!(
+            listed(inside, credentials(&list)).await[0].address,
+            "172.22.164.13:1080"
+        );
+        assert_eq!(
+            listed(outside, forwarded.clone()).await[0].address,
+            "edge.example:8444"
+        );
+        assert_eq!(
+            listed(untrusted_private, credentials(&list)).await[0].address,
+            "edge.example:8444"
+        );
         let turn_off = |token: &str| {
             set_exposure(
                 State(state.clone()),
@@ -774,24 +884,40 @@ mod tests {
         };
         assert_eq!(turn_off(&monitor).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(turn_off(&manage).await.status(), StatusCode::NO_CONTENT);
-        assert_eq!(report(true).await.headers()[EXPOSURE_HEADER], "0");
-        let list_response = list_nodes(State(state.clone()), credentials(&list)).await;
-        let body = axum::body::to_bytes(list_response.into_body(), 4096)
+        assert_eq!(
+            report(true, Some(true)).await.headers()[EXPOSURE_HEADER],
+            "0"
+        );
+        assert!(listed(outside, forwarded.clone()).await.is_empty());
+        // A legacy node reports the confirmed private-only mode without private_ready.
+        assert_eq!(report(false, None).await.headers()[EXPOSURE_HEADER], "0");
+        assert!(listed(outside, forwarded).await.is_empty());
+        assert_eq!(
+            listed(inside, credentials(&list)).await[0].address,
+            "172.22.164.13:1080"
+        );
+        let issue_for = |peer| {
+            grant(
+                State(state.clone()),
+                peer,
+                AxumPath("edge".into()),
+                credentials(&issue),
+            )
+        };
+        assert_eq!(issue_for(outside).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(issue_for(inside).await.status(), StatusCode::OK);
+        let public_view = monitor_nodes(State(state.clone()), outside, credentials(&monitor)).await;
+        let body = axum::body::to_bytes(public_view.into_body(), 4096)
             .await
             .unwrap();
-        assert_eq!(&body[..], b"[]");
-        assert_eq!(report(false).await.headers()[EXPOSURE_HEADER], "0");
-        let list_response = list_nodes(State(state.clone()), credentials(&list)).await;
-        let body = axum::body::to_bytes(list_response.into_body(), 4096)
-            .await
-            .unwrap();
-        let visible: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(visible[0]["address"], "172.22.164.13:1080");
-        let response = monitor_nodes(State(state.clone()), credentials(&monitor)).await;
+        let snapshot: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(snapshot["nodes"][0]["client_address"].is_null());
+        let response = monitor_nodes(State(state.clone()), inside, credentials(&monitor)).await;
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
         let snapshot: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snapshot["nodes"][0]["client_address"], "172.22.164.13:1080");
         assert_eq!(snapshot["nodes"][0]["connections"]["upload_bytes"], 1048);
         assert_eq!(snapshot["nodes"][0]["connections"]["download_bytes"], 8192);
         assert_eq!(
@@ -871,21 +997,23 @@ mod tests {
         .unwrap();
         let state = AppState {
             db: Arc::new(db.path().into()),
+            private_client_cidrs: vec!["172.22.160.0/20".parse().unwrap()].into(),
         };
+        let peer = ConnectInfo("198.51.100.15:40000".parse().unwrap());
         assert_eq!(
-            monitor_nodes(State(state.clone()), HeaderMap::new())
+            monitor_nodes(State(state.clone()), peer, HeaderMap::new())
                 .await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            monitor_nodes(State(state.clone()), credentials(&list_token))
+            monitor_nodes(State(state.clone()), peer, credentials(&list_token))
                 .await
                 .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            list_nodes(State(state.clone()), credentials(&monitor_token))
+            list_nodes(State(state.clone()), peer, credentials(&monitor_token))
                 .await
                 .status(),
             StatusCode::FORBIDDEN
@@ -903,7 +1031,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let response = monitor_nodes(State(state.clone()), credentials(&monitor_token)).await;
+        let response = monitor_nodes(State(state.clone()), peer, credentials(&monitor_token)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -921,7 +1049,7 @@ mod tests {
         assert!(node.get("certificate_pem").is_none());
         assert!(node.get("signing_key").is_none());
 
-        let response = list_nodes(State(state.clone()), credentials(&list_token)).await;
+        let response = list_nodes(State(state.clone()), peer, credentials(&list_token)).await;
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
@@ -954,7 +1082,7 @@ mod tests {
 
         revoke_client_token(db.path(), &monitor_token).unwrap();
         assert_eq!(
-            monitor_nodes(State(state), credentials(&monitor_token))
+            monitor_nodes(State(state), peer, credentials(&monitor_token))
                 .await
                 .status(),
             StatusCode::FORBIDDEN

@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 
 pub const NODE_SERVICE: &str = "egressdeck-node";
+pub const PRIVATE_NODE_SERVICE: &str = "egressdeck-node-private";
 
 #[derive(Debug, Clone)]
 pub enum Backend {
@@ -16,7 +17,8 @@ pub enum Backend {
 
 pub struct NodeContext<'a> {
     pub listen: SocketAddr,
-    pub private_only: bool,
+    pub public: bool,
+    pub private_listen: Option<SocketAddr>,
     pub certificate: &'a Path,
     pub private_key: &'a Path,
     pub auth_addr: SocketAddr,
@@ -105,38 +107,52 @@ pub fn launch_client(
     }
 }
 
+fn node_service(context: &NodeContext<'_>, listen: SocketAddr, name: &str) -> Value {
+    json!({
+        "name": name,
+        "addr": listen.to_string(),
+        "bypass": "egressdeck-public-destinations",
+        "resolver": "egressdeck-public-resolver",
+        "recorders": [{
+            "name": "egressdeck-traffic",
+            "record": "recorder.service.handler"
+        }],
+        "handler": {
+            "type": "socks5",
+            "auther": "egressdeck-credentials",
+            "metadata": {
+                "bind": false,
+                "udp": false,
+                "notls": true,
+                "recorder.period": "5s"
+            }
+        },
+        "listener": {
+            "type": "tls",
+            "tls": {
+                "certFile": context.certificate,
+                "keyFile": context.private_key
+            }
+        }
+    })
+}
+
 fn node_config(context: &NodeContext<'_>, traffic_key: &str) -> Value {
     let resolver_url = format!("http://{}/resolver", context.auth_addr);
     let auth_url = format!("http://{}/auth", context.auth_addr);
 
+    let public = context
+        .public
+        .then(|| node_service(context, context.listen, NODE_SERVICE));
+    let private = context.private_listen.map(|listen| {
+        let mut service = node_service(context, listen, PRIVATE_NODE_SERVICE);
+        service["admission"] = json!("egressdeck-private-sources");
+        service
+    });
+    let services: Vec<_> = public.into_iter().chain(private).collect();
+
     let mut config = json!({
-        "services": [{
-            "name": NODE_SERVICE,
-            "addr": context.listen.to_string(),
-            "bypass": "egressdeck-public-destinations",
-            "resolver": "egressdeck-public-resolver",
-            "recorders": [{
-                "name": "egressdeck-traffic",
-                "record": "recorder.service.handler"
-            }],
-            "handler": {
-                "type": "socks5",
-                "auther": "egressdeck-credentials",
-                "metadata": {
-                    "bind": false,
-                    "udp": false,
-                    "notls": true,
-                    "recorder.period": "5s"
-                }
-            },
-            "listener": {
-                "type": "tls",
-                "tls": {
-                    "certFile": context.certificate,
-                    "keyFile": context.private_key
-                }
-            }
-        }],
+        "services": services,
         "authers": [{
             "name": "egressdeck-credentials",
             "plugin": {
@@ -169,8 +185,7 @@ fn node_config(context: &NodeContext<'_>, traffic_key: &str) -> Value {
             "output": "stderr"
         }
     });
-    if context.private_only {
-        config["services"][0]["admission"] = json!("egressdeck-private-sources");
+    if context.private_listen.is_some() {
         config["admissions"] = json!([{
             "name": "egressdeck-private-sources",
             "whitelist": true,
@@ -364,7 +379,8 @@ mod tests {
     fn node_counts_forwarded_sessions_instead_of_listener_connections() {
         let context = NodeContext {
             listen: "127.0.0.1:8443".parse().unwrap(),
-            private_only: false,
+            public: true,
+            private_listen: None,
             certificate: Path::new("cert.pem"),
             private_key: Path::new("key.pem"),
             auth_addr: "127.0.0.1:8100".parse().unwrap(),
@@ -381,5 +397,30 @@ mod tests {
             config["recorders"][0]["plugin"]["addr"],
             "http://127.0.0.1:8100/traffic/secret"
         );
+    }
+
+    #[test]
+    fn node_keeps_the_private_listener_in_both_public_modes() {
+        let mut context = NodeContext {
+            listen: "172.22.164.13:8443".parse().unwrap(),
+            public: true,
+            private_listen: Some("172.22.164.13:1080".parse().unwrap()),
+            certificate: Path::new("cert.pem"),
+            private_key: Path::new("key.pem"),
+            auth_addr: "127.0.0.1:8100".parse().unwrap(),
+        };
+        let config = node_config(&context, "secret");
+        let services = config["services"].as_array().unwrap();
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[0]["addr"], "172.22.164.13:8443");
+        assert!(services[0].get("admission").is_none());
+        assert_eq!(services[1]["addr"], "172.22.164.13:1080");
+        assert_eq!(services[1]["admission"], "egressdeck-private-sources");
+        assert_eq!(services[1]["recorders"], services[0]["recorders"]);
+        assert_ne!(services[0]["name"], services[1]["name"]);
+
+        context.public = false;
+        let config = node_config(&context, "secret");
+        assert_eq!(config["services"], json!([services[1]]));
     }
 }

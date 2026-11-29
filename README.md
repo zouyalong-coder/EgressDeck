@@ -38,6 +38,8 @@ sudo install -m 0755 target/release/egressdeck /usr/local/bin/egressdeck
 ```sh
 export EGRESSDECK_DB="$HOME/.egressdeck/server.sqlite"
 export POOL_URL='https://pool.example.com:8443'
+# 混合内网和公网入口时，取消注释并填写可达节点内网入口的调用方网段
+# export EGRESSDECK_PRIVATE_CLIENT_CIDRS='10.20.0.0/24'
 
 egressdeck server serve --listen 0.0.0.0:8443 \
   --cert /etc/egressdeck/server.pem \
@@ -45,6 +47,8 @@ egressdeck server serve --listen 0.0.0.0:8443 \
 ```
 
 云安全组和主机防火墙应允许节点及调用方访问管理服务的 TCP 8443。如果修改端口，同时更新 `--listen`、安全组或防火墙规则，以及客户端使用的 HTTPS 地址。
+
+混合部署时，可以用 `--private-client-cidr` 指定可访问节点内网入口的客户端网段，也可通过 `EGRESSDECK_PRIVATE_CLIENT_CIDRS` 传入逗号分隔的 CIDR。管理服务使用 HTTPS 连接的实际 TCP 来源 IP 匹配网段，适合由客户端直连。未配置网段时，所有调用方都使用公网发现视图。
 
 ### 3. 让代理节点入池
 
@@ -62,7 +66,7 @@ egressdeck server invite --node east \
 
 - `--advertise` 指定调用方能直连的代理入口，接受域名、IPv4 或带方括号的 IPv6。代理节点会以发布的主机名或 IP 生成节点证书。
 - `--listen` 默认监听发布地址所用的端口。若云平台将公网 IP 或端口映射到节点网卡，可追加 `--listen 0.0.0.0:9443` 或绑定节点实际拥有的地址及映射端口。
-- 需要在管理页关闭公网入口时，首次入池就追加 `--private-listen 10.20.0.11:1080`。使用节点实际拥有的内网 IP，内网和公网监听端口需不同。
+- 需要向内网调用方发布内网入口或在管理页切换公网入口时，首次入池就追加 `--private-listen 10.20.0.11:1080`。使用节点实际拥有的内网 IP，内网和公网监听端口需不同。公网启用时两个入口同时监听。
 - 允许调用方访问已发布代理端口的 TCP 入站。使用内网入口时，调用方需要对应的内网路由。当前版本需要可达的 TCP 入口，暂无 NAT 打洞支持。
 - 同一管理服务可以有内网和公网访问地址。入池命令的 `--server` 可使用节点能访问的内网 HTTPS 地址，客户端环境变量则填客户端能访问的管理服务地址。证书需覆盖各自的访问名称。
 
@@ -105,6 +109,7 @@ Wants=network-online.target
 
 [Service]
 User=egressdeck
+# Environment=EGRESSDECK_PRIVATE_CLIENT_CIDRS=10.20.0.0/24
 ExecStart=/usr/local/bin/egressdeck server --db /var/lib/egressdeck/server.sqlite serve --listen 0.0.0.0:8443 --cert /etc/egressdeck/server.pem --key /etc/egressdeck/server-key.pem
 Restart=on-failure
 
@@ -197,6 +202,8 @@ curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_ISSUE_TOKEN" \
 | `GET /v1/nodes` | `list` | 节点数组。每项包含 `id`、`address`、`protocol`、`certificate_pem`。 |
 | `POST /v1/nodes/{id}/grants` | `issue` | SOCKS5 的 `username`、`password` 和 `expires_at`。 |
 
+配置网段内的调用方优先取得节点已就绪的内网入口，只有公网入口的节点仍返回公网地址。其他调用方只发现已启用公网且就绪的节点。凭证签发使用相同的可用范围。管理页的接入弹窗也按浏览器所在网络显示入口。
+
 直接接入时，通过 `address` 建立到所选节点的 TLS 连接，用 `certificate_pem` 校验节点证书及发布的主机名或 IP，然后在 TLS 连接内执行 SOCKS5 用户名密码认证。代理节点当前支持 TCP CONNECT。
 
 每组代理凭证可在签发后的 5 分钟内建立多条连接，到期时已建立的连接可以自然结束。CLI 的 `client proxy` 或 Python 的 HTTP 客户端需要获取新凭证时，重新启动对应的命令或客户端。管理服务暂时失联时，节点仍能校验尚未到期的凭证。
@@ -205,7 +212,7 @@ curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_ISSUE_TOKEN" \
 
 ### 公网入口开关
 
-首次入池配置过 `--private-listen` 的 GOST 节点可在管理页切换公网入口。使用 `egressdeck server token manage` 签发管理令牌，登录后操作。关闭公网会结束该入口的现有连接，节点随后发布内网入口，并继续校验 TLS 和短期凭证。页面显示「切换中」，直到节点确认新入口。重新开启公网后，调用方可再次使用公网入口。安全组和防火墙端口规则由部署方配置。
+首次入池配置过 `--private-listen` 的 GOST 节点可在管理页切换公网入口。使用 `egressdeck server token manage` 签发管理令牌，登录后操作。切换会重启节点的代理监听，页面显示「切换中」，直到节点确认就绪。关闭公网后，配置网段内的调用方可以继续从内网接入。安全组和防火墙端口规则由部署方配置。
 
 ### 心跳与流量
 

@@ -37,6 +37,8 @@ pub struct HeartbeatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connections: Option<ConnectionStats>,
 }
 

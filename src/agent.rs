@@ -385,6 +385,7 @@ async fn heartbeats(
             HeartbeatRequest {
                 ready,
                 public_active: identity.private_listen.map(|_| public),
+                private_ready: identity.private_listen.map(|_| ready),
                 connections,
             },
         )
@@ -488,6 +489,7 @@ pub async fn run(options: Options) -> Result<()> {
     let unavailable = || HeartbeatRequest {
         ready: false,
         public_active: None,
+        private_ready: None,
         connections: None,
     };
     let enabled =
@@ -531,7 +533,8 @@ pub async fn run(options: Options) -> Result<()> {
     secure_write(&private_key, identity.private_key_pem.as_bytes())?;
     let context = NodeContext {
         listen: identity.listen,
-        private_only: false,
+        public,
+        private_listen: identity.private_listen,
         certificate: &certificate,
         private_key: &private_key,
         auth_addr,
@@ -577,17 +580,18 @@ async fn supervise(
             std::future::pending::<()>().await;
         }
         let public = *exposure.borrow_and_update();
-        let private_listen = identity.private_listen.filter(|_| !public);
-        let host = match private_listen {
-            Some(address) => address.ip().to_string(),
-            None => endpoint_host(&identity.address)?,
-        };
-        let target = tls_target(&identity.certificate_pem, &host)?;
-        let context = NodeContext {
-            listen: private_listen.unwrap_or(context.listen),
-            private_only: private_listen.is_some(),
-            ..context
-        };
+        let mut checks = Vec::with_capacity(2);
+        if public {
+            let host = endpoint_host(&identity.address)?;
+            checks.push((
+                context.listen,
+                tls_target(&identity.certificate_pem, &host)?,
+            ));
+        }
+        if let Some(listen) = context.private_listen {
+            let host = listen.ip().to_string();
+            checks.push((listen, tls_target(&identity.certificate_pem, &host)?));
+        }
         status.send_if_modified(|old| {
             let changed = old.public != public || old.ready;
             *old = ProxyStatus {
@@ -606,7 +610,7 @@ async fn supervise(
             Ok::<_, anyhow::Error>(observation.key.clone())
         })
         .await??;
-        match launch_node(backend, work, NodeContext { ..context }, &key) {
+        match launch_node(backend, work, NodeContext { public, ..context }, &key) {
             Ok(mut child) => {
                 let mut healthy_at = Instant::now();
                 loop {
@@ -616,15 +620,18 @@ async fn supervise(
                     }
                     if !state.revoked.load(Ordering::Acquire) {
                         let health = issue_grant(&state.node_id, &identity.signing_key, now())?;
-                        let ready = timeout(
-                            Duration::from_secs(2),
-                            tls_socks_readiness(
-                                context.listen,
-                                &target,
-                                &health.username,
-                                &health.password,
-                            ),
-                        )
+                        let ready = timeout(Duration::from_secs(2), async {
+                            for (listen, target) in &checks {
+                                tls_socks_readiness(
+                                    *listen,
+                                    target,
+                                    &health.username,
+                                    &health.password,
+                                )
+                                .await?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        })
                         .await
                         .is_ok_and(|result| result.is_ok());
                         status.send_if_modified(|old| {

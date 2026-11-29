@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
-use crate::backend::NODE_SERVICE;
+use crate::backend::{NODE_SERVICE, PRIVATE_NODE_SERVICE};
 use crate::protocol::{ConnectionStats, RECENT_TRAFFIC_SECONDS, TrafficBytes};
 use crate::runtime::create_db;
 
@@ -65,7 +65,7 @@ impl TrafficStore {
 
     pub(crate) fn record(&mut self, record: TrafficRecord, received_at: i64) -> Result<()> {
         // GOST sets dst after upstream dial and sets err if the CONNECT reply fails.
-        if record.service != NODE_SERVICE
+        if !matches!(record.service.as_str(), NODE_SERVICE | PRIVATE_NODE_SERVICE)
             || record.network != "tcp"
             || record.dst.is_empty()
             || !record.err.is_empty()

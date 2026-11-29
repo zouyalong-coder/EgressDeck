@@ -406,6 +406,7 @@ dependencies = [
  "clap",
  "fs2",
  "hmac",
+ "ipnet",
  "libc",
  "rand 0.8.8",
  "rcgen",

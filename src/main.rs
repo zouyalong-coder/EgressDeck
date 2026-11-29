@@ -58,6 +58,13 @@ enum ServerCommand {
         cert: PathBuf,
         #[arg(long)]
         key: PathBuf,
+        /// Private CIDRs whose clients prefer private proxy endpoints.
+        #[arg(
+            long = "private-client-cidr",
+            env = "EGRESSDECK_PRIVATE_CLIENT_CIDRS",
+            value_delimiter = ','
+        )]
+        private_client_cidrs: Vec<ipnet::IpNet>,
     },
     /// Print a node enrollment command valid for ten minutes.
     Invite {
@@ -214,9 +221,12 @@ async fn main() -> Result<()> {
         .init();
     match cli.role {
         Role::Server { db, command } => match command {
-            ServerCommand::Serve { listen, cert, key } => {
-                control::serve(&db, listen, &cert, &key).await?
-            }
+            ServerCommand::Serve {
+                listen,
+                cert,
+                key,
+                private_client_cidrs,
+            } => control::serve(&db, listen, &cert, &key, private_client_cidrs).await?,
             ServerCommand::Invite {
                 node,
                 server,
