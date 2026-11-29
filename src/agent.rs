@@ -2,31 +2,38 @@ use std::fs::{self, OpenOptions};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use axum::{Json, Router, extract::State, routing::post};
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State},
+    routing::post,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rcgen::{CertificateParams, KeyPair};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
     sync::watch,
+    task::spawn_blocking,
     time::{Instant, sleep, timeout},
 };
 
 use crate::backend::{Backend, NodeContext, launch_node};
 use crate::protocol::{
-    EnrollRequest, EnrollResponse, HEARTBEAT_SECONDS, HeartbeatRequest, endpoint_host, issue_grant,
-    now, random_secret, valid_secret, verify_grant,
+    EXPOSURE_HEADER, EnrollRequest, EnrollResponse, HEARTBEAT_SECONDS, HeartbeatRequest,
+    endpoint_host, issue_grant, now, random_secret, valid_secret, verify_grant,
 };
 use crate::runtime::{
-    Management, private_temp_dir, public_ip, require_success, secure_dir, secure_write,
+    Management, private_ip, private_temp_dir, public_ip, require_success, secure_dir, secure_write,
     shutdown_signal, tls_socks_readiness, tls_target,
 };
+use crate::traffic::{TrafficRecord, TrafficStore};
 
 pub struct Options {
     pub state_dir: PathBuf,
@@ -34,6 +41,7 @@ pub struct Options {
     pub ca: Option<PathBuf>,
     pub advertise: Option<String>,
     pub listen: Option<SocketAddr>,
+    pub private_listen: Option<SocketAddr>,
     pub invite: Option<String>,
     pub backend: Backend,
 }
@@ -43,6 +51,8 @@ struct Identity {
     server: String,
     ca: Option<PathBuf>,
     listen: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_listen: Option<SocketAddr>,
     invite: Option<String>,
     node_id: Option<String>,
     node_token: String,
@@ -90,8 +100,24 @@ impl Identity {
             .context("resolve HTTPS CA path")?;
         Management::new(&server, ca.as_deref())?;
 
+        let mut names = vec![host];
+        if let Some(private) = options.private_listen {
+            ensure!(
+                private_ip(private.ip()) && private.port() != 0,
+                "expected a private IP and fixed port"
+            );
+            ensure!(
+                private.port() != listen.port(),
+                "use distinct public and private listen ports"
+            );
+            ensure!(
+                names[0].parse::<IpAddr>().map_or(true, public_ip),
+                "--advertise must be a public IP or hostname when using --private-listen"
+            );
+            names.push(private.ip().to_string());
+        }
         let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(vec![host])?;
+        let mut params = CertificateParams::new(names)?;
         let current_time = time::OffsetDateTime::now_utc();
         params.not_before = current_time - time::Duration::days(1);
         params.not_after = current_time + time::Duration::days(365);
@@ -100,6 +126,7 @@ impl Identity {
             server,
             ca,
             listen,
+            private_listen: options.private_listen,
             address,
             certificate_pem,
             invite: Some(invite.to_owned()),
@@ -119,6 +146,7 @@ impl Identity {
             node_token: self.node_token.clone(),
             signing_key: self.signing_key.clone(),
             address: self.address.clone(),
+            private_address: self.private_listen.map(|listen| listen.to_string()),
             certificate_pem: self.certificate_pem.clone(),
         };
         let response = management
@@ -140,6 +168,44 @@ struct AuthState {
     node_id: String,
     signing_key: String,
     revoked: Arc<AtomicBool>,
+    observation: Arc<Mutex<Observation>>,
+}
+
+struct Observation {
+    key: String,
+    traffic: Option<TrafficStore>,
+}
+
+#[derive(Deserialize)]
+struct TrafficReport {
+    data: String,
+}
+
+async fn record_traffic(
+    State(state): State<AuthState>,
+    AxumPath(key): AxumPath<String>,
+    Json(report): Json<TrafficReport>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let received_at = now();
+    let data = STANDARD
+        .decode(report.data)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let record: TrafficRecord =
+        serde_json::from_slice(&data).map_err(|_| StatusCode::BAD_REQUEST)?;
+    spawn_blocking(move || {
+        let mut observation = state.observation.lock().expect("observation lock poisoned");
+        if observation.key != key {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let traffic = observation.traffic.as_mut().ok_or(StatusCode::FORBIDDEN)?;
+        traffic.record(record, received_at).map_err(|error| {
+            tracing::error!(%error, "could not persist proxy traffic");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -220,15 +286,21 @@ async fn resolve(Json(request): Json<ResolveRequest>) -> Json<ResolveResponse> {
 }
 
 enum Heartbeat {
-    Accepted,
+    Accepted(Option<bool>),
     Revoked,
+}
+
+#[derive(Clone, Copy)]
+struct ProxyStatus {
+    ready: bool,
+    public: bool,
 }
 
 async fn send_heartbeat(
     management: &Management,
     node_id: &str,
     token: &str,
-    ready: bool,
+    body: HeartbeatRequest,
 ) -> Result<Heartbeat> {
     let response = management
         .request(
@@ -236,11 +308,20 @@ async fn send_heartbeat(
             &format!("/v1/nodes/{node_id}/heartbeat"),
             token,
         )
-        .json(&HeartbeatRequest { ready })
+        .json(&body)
         .send()
         .await?;
     match response.status() {
-        StatusCode::NO_CONTENT => Ok(Heartbeat::Accepted),
+        StatusCode::NO_CONTENT => Ok(Heartbeat::Accepted(
+            response
+                .headers()
+                .get(EXPOSURE_HEADER)
+                .and_then(|value| match value.as_bytes() {
+                    b"1" => Some(true),
+                    b"0" => Some(false),
+                    _ => None,
+                }),
+        )),
         StatusCode::FORBIDDEN => Ok(Heartbeat::Revoked),
         other => bail!("heartbeat returned HTTP {other}"),
     }
@@ -255,12 +336,13 @@ fn mark_revoked(flag: &AtomicBool, path: &Path) {
 
 async fn heartbeats(
     management: &Management,
-    node_id: &str,
-    token: &str,
-    revoked: &AtomicBool,
+    identity: &Identity,
+    state: &AuthState,
     revoked_path: &Path,
-    mut readiness: watch::Receiver<bool>,
+    mut readiness: watch::Receiver<ProxyStatus>,
+    exposure: watch::Sender<bool>,
 ) {
+    let node_id = &state.node_id;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECONDS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -270,11 +352,56 @@ async fn heartbeats(
                 if changed.is_err() { return; }
             }
         }
-        let ready = *readiness.borrow_and_update();
-        match send_heartbeat(management, node_id, token, ready).await {
-            Ok(Heartbeat::Accepted) => {}
+        let ProxyStatus { ready, public } = *readiness.borrow_and_update();
+        let connections = if ready {
+            let observation = Arc::clone(&state.observation);
+            let sample = spawn_blocking(move || {
+                observation
+                    .lock()
+                    .expect("observation lock poisoned")
+                    .traffic
+                    .as_ref()
+                    .map(|store| store.sample(now()))
+                    .transpose()
+            })
+            .await;
+            match sample
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
+            {
+                Ok(sample) => sample,
+                Err(error) => {
+                    tracing::error!(%error, "could not sample proxy traffic");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match send_heartbeat(
+            management,
+            node_id,
+            &identity.node_token,
+            HeartbeatRequest {
+                ready,
+                public_active: identity.private_listen.map(|_| public),
+                connections,
+            },
+        )
+        .await
+        {
+            Ok(Heartbeat::Accepted(enabled)) => {
+                if identity.private_listen.is_some() {
+                    exposure.send_if_modified(|old| {
+                        let enabled = enabled.unwrap_or(false);
+                        let changed = *old != enabled;
+                        *old = enabled;
+                        changed
+                    });
+                }
+            }
             Ok(Heartbeat::Revoked) => {
-                mark_revoked(revoked, revoked_path);
+                mark_revoked(&state.revoked, revoked_path);
                 tracing::warn!(%node_id, "node revoked; new proxy authentication disabled");
                 return;
             }
@@ -321,6 +448,16 @@ pub async fn run(options: Options) -> Result<()> {
             "--listen differs from the saved identity"
         );
     }
+    if let Some(listen) = options.private_listen {
+        ensure!(
+            Some(listen) == identity.private_listen,
+            "--private-listen differs from the saved identity"
+        );
+    }
+    ensure!(
+        identity.private_listen.is_none() || matches!(&options.backend, Backend::Gost(_)),
+        "--private-listen requires the GOST backend"
+    );
     if let Some(address) = &options.advertise {
         ensure!(
             address == &identity.address,
@@ -348,25 +485,44 @@ pub async fn run(options: Options) -> Result<()> {
         .as_deref()
         .context("missing node identifier")?;
     let revoked = Arc::new(AtomicBool::new(false));
-    match send_heartbeat(&management, node_id, &identity.node_token, false).await {
-        Ok(Heartbeat::Revoked) => {
-            mark_revoked(&revoked, &revoked_path);
-            bail!("node is revoked; enroll its replacement using a fresh state directory");
-        }
-        Ok(Heartbeat::Accepted) => {}
-        Err(error) => tracing::warn!(%error, "management server unavailable at startup"),
-    }
+    let unavailable = || HeartbeatRequest {
+        ready: false,
+        public_active: None,
+        connections: None,
+    };
+    let enabled =
+        match send_heartbeat(&management, node_id, &identity.node_token, unavailable()).await {
+            Ok(Heartbeat::Revoked) => {
+                mark_revoked(&revoked, &revoked_path);
+                bail!("node is revoked; enroll its replacement using a fresh state directory");
+            }
+            Ok(Heartbeat::Accepted(enabled)) => enabled,
+            Err(error) => {
+                tracing::warn!(%error, "management server unavailable at startup");
+                None
+            }
+        };
+    let public = identity.private_listen.is_none() || enabled.unwrap_or(false);
+    let (exposure_tx, exposure) = watch::channel(public);
     let auth_state = AuthState {
         node_id: node_id.to_owned(),
         signing_key: identity.signing_key.clone(),
         revoked: Arc::clone(&revoked),
+        observation: Arc::new(Mutex::new(Observation {
+            key: String::new(),
+            traffic: matches!(&options.backend, Backend::Gost(_))
+                .then(|| TrafficStore::open(&options.state_dir.join("traffic.sqlite")))
+                .transpose()?,
+        })),
     };
     let auth_listener = TcpListener::bind("127.0.0.1:0").await?;
     let auth_addr = auth_listener.local_addr()?;
     let app = Router::new()
         .route("/auth", post(authenticate))
         .route("/resolver", post(resolve))
-        .with_state(auth_state);
+        .route("/traffic/{key}", post(record_traffic))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .with_state(auth_state.clone());
 
     let work = private_temp_dir("runtime-", Some(&fs::canonicalize(&options.state_dir)?))?;
     let certificate = work.path().join("node.pem");
@@ -375,28 +531,32 @@ pub async fn run(options: Options) -> Result<()> {
     secure_write(&private_key, identity.private_key_pem.as_bytes())?;
     let context = NodeContext {
         listen: identity.listen,
+        private_only: false,
         certificate: &certificate,
         private_key: &private_key,
         auth_addr,
     };
-    let (status, readiness) = watch::channel(false);
+    let (status, readiness) = watch::channel(ProxyStatus {
+        ready: false,
+        public,
+    });
     let heartbeat_task = heartbeats(
         &management,
-        node_id,
-        &identity.node_token,
-        &revoked,
+        &identity,
+        &auth_state,
         &revoked_path,
         readiness,
+        exposure_tx,
     );
     let result = tokio::select! {
         result = shutdown_signal() => result,
         result = async { axum::serve(auth_listener, app).await } => result.context("backend callback server stopped"),
-        result = supervise(&options.backend, work.path(), context, &identity, node_id, &revoked, status) => result,
+        result = supervise(&options.backend, work.path(), context, &identity, &auth_state, status, exposure) => result,
         result = async { heartbeat_task.await; std::future::pending::<Result<()>>().await } => result,
     };
     let _ = timeout(
         Duration::from_secs(2),
-        send_heartbeat(&management, node_id, &identity.node_token, false),
+        send_heartbeat(&management, node_id, &identity.node_token, unavailable()),
     )
     .await;
     result
@@ -407,18 +567,46 @@ async fn supervise(
     work: &Path,
     context: NodeContext<'_>,
     identity: &Identity,
-    node_id: &str,
-    revoked: &AtomicBool,
-    status: watch::Sender<bool>,
+    state: &AuthState,
+    status: watch::Sender<ProxyStatus>,
+    mut exposure: watch::Receiver<bool>,
 ) -> Result<()> {
-    let host = endpoint_host(&identity.address)?;
-    let target = tls_target(&identity.certificate_pem, &host)?;
     let mut backoff = Duration::from_secs(1);
-    loop {
-        if revoked.load(Ordering::Acquire) {
+    'profiles: loop {
+        if state.revoked.load(Ordering::Acquire) {
             std::future::pending::<()>().await;
         }
-        match launch_node(backend, work, NodeContext { ..context }) {
+        let public = *exposure.borrow_and_update();
+        let private_listen = identity.private_listen.filter(|_| !public);
+        let host = match private_listen {
+            Some(address) => address.ip().to_string(),
+            None => endpoint_host(&identity.address)?,
+        };
+        let target = tls_target(&identity.certificate_pem, &host)?;
+        let context = NodeContext {
+            listen: private_listen.unwrap_or(context.listen),
+            private_only: private_listen.is_some(),
+            ..context
+        };
+        status.send_if_modified(|old| {
+            let changed = old.public != public || old.ready;
+            *old = ProxyStatus {
+                ready: false,
+                public,
+            };
+            changed
+        });
+        let observation = Arc::clone(&state.observation);
+        let key = spawn_blocking(move || {
+            let mut observation = observation.lock().expect("observation lock poisoned");
+            if let Some(store) = &observation.traffic {
+                store.reset_sessions()?;
+            }
+            observation.key = random_secret();
+            Ok::<_, anyhow::Error>(observation.key.clone())
+        })
+        .await??;
+        match launch_node(backend, work, NodeContext { ..context }, &key) {
             Ok(mut child) => {
                 let mut healthy_at = Instant::now();
                 loop {
@@ -426,8 +614,8 @@ async fn supervise(
                         tracing::warn!(%exit, "proxy backend exited");
                         break;
                     }
-                    if !revoked.load(Ordering::Acquire) {
-                        let health = issue_grant(node_id, &identity.signing_key, now())?;
+                    if !state.revoked.load(Ordering::Acquire) {
+                        let health = issue_grant(&state.node_id, &identity.signing_key, now())?;
                         let ready = timeout(
                             Duration::from_secs(2),
                             tls_socks_readiness(
@@ -440,8 +628,8 @@ async fn supervise(
                         .await
                         .is_ok_and(|result| result.is_ok());
                         status.send_if_modified(|old| {
-                            let changed = *old != ready;
-                            *old = ready;
+                            let changed = old.ready != ready;
+                            old.ready = ready;
                             changed
                         });
                         if ready {
@@ -453,13 +641,28 @@ async fn supervise(
                             break;
                         }
                     }
-                    sleep(Duration::from_secs(2)).await;
+                    tokio::select! {
+                        _ = sleep(Duration::from_secs(2)) => {},
+                        changed = exposure.changed() => {
+                            changed.context("exposure channel closed")?;
+                            child.kill().await?;
+                            backoff = Duration::from_secs(1);
+                            continue 'profiles;
+                        }
+                    }
                 }
             }
             Err(error) => tracing::warn!(%error, "unable to start proxy backend"),
         }
-        status.send_if_modified(std::mem::take);
-        sleep(backoff).await;
+        status.send_if_modified(|old| std::mem::take(&mut old.ready));
+        tokio::select! {
+            _ = sleep(backoff) => {},
+            changed = exposure.changed() => {
+                changed.context("exposure channel closed")?;
+                backoff = Duration::from_secs(1);
+                continue 'profiles;
+            }
+        }
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }

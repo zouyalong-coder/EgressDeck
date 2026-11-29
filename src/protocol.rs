@@ -10,15 +10,19 @@ use sha2::{Digest, Sha256};
 
 pub const HEARTBEAT_SECONDS: u64 = 10;
 pub const OFFLINE_SECONDS: i64 = 30;
+pub const RECENT_TRAFFIC_SECONDS: i64 = 5 * 60;
 pub const GRANT_SECONDS: i64 = 300;
 pub const INVITE_SECONDS: i64 = 600;
 pub const PROTOCOL: &str = "socks5+tls";
+pub const EXPOSURE_HEADER: &str = "x-egressdeck-public-enabled";
 
 #[derive(Serialize, Deserialize)]
 pub struct EnrollRequest {
     pub node_token: String,
     pub signing_key: String,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_address: Option<String>,
     pub certificate_pem: String,
 }
 
@@ -30,6 +34,30 @@ pub struct EnrollResponse {
 #[derive(Serialize, Deserialize)]
 pub struct HeartbeatRequest {
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<ConnectionStats>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct ConnectionStats {
+    pub sampled_at: i64,
+    pub current: u64,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_bytes: Option<u64>,
+    // Present when the node is reporting durable totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_traffic: Option<TrafficBytes>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct TrafficBytes {
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]

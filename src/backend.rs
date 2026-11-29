@@ -6,6 +6,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 
+pub const NODE_SERVICE: &str = "egressdeck-node";
+
 #[derive(Debug, Clone)]
 pub enum Backend {
     Gost(PathBuf),
@@ -14,6 +16,7 @@ pub enum Backend {
 
 pub struct NodeContext<'a> {
     pub listen: SocketAddr,
+    pub private_only: bool,
     pub certificate: &'a Path,
     pub private_key: &'a Path,
     pub auth_addr: SocketAddr,
@@ -67,10 +70,15 @@ impl Backend {
     }
 }
 
-pub fn launch_node(backend: &Backend, work_dir: &Path, context: NodeContext<'_>) -> Result<Child> {
+pub fn launch_node(
+    backend: &Backend,
+    work_dir: &Path,
+    context: NodeContext<'_>,
+    traffic_key: &str,
+) -> Result<Child> {
     match backend {
         Backend::Gost(executable) => {
-            let config = node_config(&context);
+            let config = node_config(&context, traffic_key);
             launch_gost(executable, work_dir, "node", &config)
         }
         Backend::Command(executable) => {
@@ -97,23 +105,28 @@ pub fn launch_client(
     }
 }
 
-fn node_config(context: &NodeContext<'_>) -> Value {
+fn node_config(context: &NodeContext<'_>, traffic_key: &str) -> Value {
     let resolver_url = format!("http://{}/resolver", context.auth_addr);
     let auth_url = format!("http://{}/auth", context.auth_addr);
 
-    json!({
+    let mut config = json!({
         "services": [{
-            "name": "egressdeck-node",
+            "name": NODE_SERVICE,
             "addr": context.listen.to_string(),
             "bypass": "egressdeck-public-destinations",
             "resolver": "egressdeck-public-resolver",
+            "recorders": [{
+                "name": "egressdeck-traffic",
+                "record": "recorder.service.handler"
+            }],
             "handler": {
                 "type": "socks5",
                 "auther": "egressdeck-credentials",
                 "metadata": {
                     "bind": false,
                     "udp": false,
-                    "notls": true
+                    "notls": true,
+                    "recorder.period": "5s"
                 }
             },
             "listener": {
@@ -138,6 +151,14 @@ fn node_config(context: &NodeContext<'_>) -> Value {
                 "addr": resolver_url
             }
         }],
+        "recorders": [{
+            "name": "egressdeck-traffic",
+            "plugin": {
+                "type": "http",
+                "addr": format!("http://{}/traffic/{traffic_key}", context.auth_addr),
+                "timeout": "2s"
+            }
+        }],
         "bypasses": [{
             "name": "egressdeck-public-destinations",
             "matchers": denied_destination_matchers()
@@ -147,7 +168,16 @@ fn node_config(context: &NodeContext<'_>) -> Value {
             "format": "json",
             "output": "stderr"
         }
-    })
+    });
+    if context.private_only {
+        config["services"][0]["admission"] = json!("egressdeck-private-sources");
+        config["admissions"] = json!([{
+            "name": "egressdeck-private-sources",
+            "whitelist": true,
+            "matchers": ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+        }]);
+    }
+    config
 }
 
 fn client_config(context: &ClientContext<'_>) -> Value {
@@ -324,4 +354,32 @@ fn write_private_json(work_dir: &Path, role: &str, value: &Value) -> Result<Path
     let serialized = serde_json::to_vec(value).context("serialize backend configuration")?;
     crate::runtime::secure_write(&path, &serialized)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_counts_forwarded_sessions_instead_of_listener_connections() {
+        let context = NodeContext {
+            listen: "127.0.0.1:8443".parse().unwrap(),
+            private_only: false,
+            certificate: Path::new("cert.pem"),
+            private_key: Path::new("key.pem"),
+            auth_addr: "127.0.0.1:8100".parse().unwrap(),
+        };
+        let config = node_config(&context, "secret");
+        let service = &config["services"][0];
+        assert!(service.get("observer").is_none());
+        assert_eq!(
+            service["recorders"][0]["record"],
+            "recorder.service.handler"
+        );
+        assert_eq!(service["handler"]["metadata"]["recorder.period"], "5s");
+        assert_eq!(
+            config["recorders"][0]["plugin"]["addr"],
+            "http://127.0.0.1:8100/traffic/secret"
+        );
+    }
 }

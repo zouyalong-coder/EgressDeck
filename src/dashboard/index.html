@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>节点总览 · EgressDeck</title>
+  <link rel="stylesheet" href="/admin/dashboard.css">
+  <script src="/admin/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame masthead-content">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span>EgressDeck</div>
+      <button id="sign-out" class="secondary" type="button" hidden>退出</button>
+    </div>
+  </header>
+
+  <main class="frame">
+    <section id="authenticate" class="login" aria-labelledby="login-title">
+      <h1 id="login-title">节点监控</h1>
+      <p>使用管理服务签发的令牌登录。</p>
+      <form id="login" autocomplete="off">
+        <label for="token">监控或管理令牌</label>
+        <input id="token" type="password" required maxlength="128" spellcheck="false" autocomplete="off">
+        <button id="sign-in" type="submit">查看节点</button>
+      </form>
+      <p id="login-error" class="notice" role="alert" hidden></p>
+      <p class="login-hint">在管理服务器运行 <code>egressdeck server token monitor</code> 生成令牌。登录后可查看本部署的接入命令。</p>
+      <noscript><p>请启用 JavaScript 以查看节点。</p></noscript>
+    </section>
+
+    <section id="dashboard" aria-labelledby="dashboard-title" hidden>
+      <div class="page-title">
+        <div>
+          <h1 id="dashboard-title" tabindex="-1">节点总览</h1>
+          <p class="server-clock">管理服务时间 <time id="server-time"></time> <span id="time-zone"></span></p>
+        </div>
+        <div class="page-actions">
+          <button id="open-access-guide" type="button" aria-haspopup="dialog">客户端接入</button>
+          <button id="refresh" class="secondary" type="button">立即刷新</button>
+        </div>
+      </div>
+      <p id="refresh-error" class="notice" role="status" hidden></p>
+      <p id="exposure-error" class="notice" role="alert" hidden></p>
+
+      <dl class="summary">
+        <div><dt>全部节点</dt><dd id="count-total">0</dd></div>
+        <div class="ready"><dt>可用</dt><dd id="count-ready">0</dd></div>
+        <div class="not_ready"><dt>未就绪</dt><dd id="count-not_ready">0</dd></div>
+        <div class="offline"><dt>离线</dt><dd id="count-offline">0</dd></div>
+        <div class="revoked"><dt>已撤销</dt><dd id="count-revoked">0</dd></div>
+      </dl>
+
+      <section class="table-panel" aria-labelledby="nodes-title">
+        <div class="table-toolbar">
+          <h2 id="nodes-title">节点列表 <span id="result-count" class="muted"></span></h2>
+          <div class="filters">
+            <input id="search" type="search" aria-label="搜索节点或 IP" placeholder="搜索节点或 IP">
+            <select id="status-filter" aria-label="筛选节点状态">
+              <option value="all">全部状态</option>
+              <option value="ready">可用</option>
+              <option value="not_ready">未就绪</option>
+              <option value="offline">离线</option>
+              <option value="revoked">已撤销</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-scroll" tabindex="0" role="region" aria-labelledby="nodes-title">
+          <table aria-describedby="metric-note">
+            <thead>
+              <tr>
+                <th scope="col">节点 / 代理入口</th><th scope="col">公网 IP</th><th scope="col">内网 IP</th><th scope="col">公网代理</th><th scope="col">状态</th>
+                <th scope="col">最后联系</th><th scope="col">心跳次数</th><th scope="col">当前连接</th><th scope="col">累计连接</th>
+                <th scope="col">累计上传<span class="subline">近 5 分钟</span></th>
+                <th scope="col">累计下载<span class="subline">近 5 分钟</span></th>
+                <th scope="col">采样时间</th>
+              </tr>
+            </thead>
+            <tbody id="node-rows"></tbody>
+          </table>
+        </div>
+        <p id="empty" class="empty" hidden></p>
+      </section>
+      <p id="metric-note" class="footnote">连接和流量仅统计成功建立的代理会话。累计值在重启后继续计数。</p>
+      <p id="schedule" class="footnote"></p>
+
+      <dialog id="access-guide" class="access-guide" aria-labelledby="access-title">
+        <header class="access-header">
+          <div>
+            <h2 id="access-title">客户端接入</h2>
+            <p id="copy-status" class="guide-help" role="status" hidden></p>
+          </div>
+          <button id="close-access-guide" type="button" autofocus>关闭</button>
+        </header>
+        <div class="access-content">
+          <p class="guide-help">管理服务 <code id="access-origin"></code>。调用方需能访问管理服务和所选节点的代理入口。</p>
+          <p class="guide-help">请向部署方领取 <code>list</code> 和 <code>issue</code> 令牌。部署方在管理服务器使用服务的同一个数据库，分别运行 <code>egressdeck server token list</code> 和 <code>egressdeck server token issue</code>。</p>
+
+          <div class="snippet">
+            <div class="snippet-toolbar">
+              <h3>客户端环境变量</h3>
+              <button type="button" data-copy="access-env" data-label="环境变量" aria-label="复制环境变量">复制</button>
+            </div>
+            <pre tabindex="0" aria-label="客户端环境变量"><code id="access-env"></code></pre>
+          </div>
+
+          <div class="guide-node">
+            <label for="access-node">可用节点</label>
+            <select id="access-node" aria-describedby="access-endpoint access-unavailable"></select>
+            <p id="access-endpoint" class="guide-help" hidden></p>
+            <p id="access-unavailable" class="guide-help" role="status" hidden>当前没有可用节点。节点就绪后可生成接入示例。</p>
+          </div>
+
+          <div id="access-methods" hidden>
+            <details name="access-method" open>
+              <summary>命令行与本地 SOCKS5</summary>
+              <p class="guide-help">在调用方安装 EgressDeck 和 GOST。设置上方环境变量后运行以下命令验证出口 IP。</p>
+              <div class="snippet">
+                <div class="snippet-toolbar">
+                  <h3>查询、探测与启动本地代理</h3>
+                  <button type="button" data-copy="access-cli" data-label="命令行示例" aria-label="复制命令行示例">复制</button>
+                </div>
+                <pre tabindex="0" aria-label="命令行示例"><code id="access-cli"></code></pre>
+              </div>
+              <p class="guide-help">使用本地代理时，保持 <code>client proxy</code> 命令运行，将输出的 <code>proxy_url</code> 填入应用的 SOCKS5 代理设置。短期凭证有效期为 5 分钟，到期后重新运行该命令可获取新凭证。</p>
+            </details>
+
+            <details name="access-method">
+              <summary>Python SDK</summary>
+              <p class="guide-help">在仓库根目录运行 <code>python -m pip install ./sdks/python</code>，再设置上方环境变量。SDK 直接建立到节点的 TLS 代理连接。</p>
+              <div class="snippet">
+                <div class="snippet-toolbar">
+                  <h3>通过所选节点发起请求</h3>
+                  <button type="button" data-copy="access-python" data-label="Python 示例" aria-label="复制 Python 示例">复制</button>
+                </div>
+                <pre tabindex="0" aria-label="Python 接入示例"><code id="access-python"></code></pre>
+              </div>
+            </details>
+
+            <details name="access-method">
+              <summary>HTTPS API</summary>
+              <p class="guide-help">查询节点后，使用返回的 <code>certificate_pem</code> 校验节点 TLS，在 TLS 内用签发的短期用户名和密码完成 SOCKS5 认证。管理服务使用私有 CA 时，为 <code>curl</code> 加上 <code>--cacert "$EGRESSDECK_CA"</code>。</p>
+              <div class="snippet">
+                <div class="snippet-toolbar">
+                  <h3>发现节点与签发凭证</h3>
+                  <button type="button" data-copy="access-api" data-label="API 示例" aria-label="复制 API 示例">复制</button>
+                </div>
+                <pre tabindex="0" aria-label="HTTPS API 接入示例"><code id="access-api"></code></pre>
+              </div>
+            </details>
+          </div>
+        </div>
+      </dialog>
+    </section>
+  </main>
+</body>
+</html>

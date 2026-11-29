@@ -2,10 +2,12 @@ mod agent;
 mod backend;
 mod client;
 mod control;
+mod dashboard;
 mod protocol;
 mod runtime;
+mod traffic;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -66,7 +68,7 @@ enum ServerCommand {
         #[arg(long, value_name = "HOST:PORT")]
         advertise: String,
     },
-    /// Create a bearer token for listing nodes or issuing grants.
+    /// Create a bearer token for listing nodes, issuing grants, or monitoring the pool.
     Token {
         #[arg(value_enum)]
         scope: Scope,
@@ -81,12 +83,23 @@ enum ServerCommand {
         #[arg(long)]
         node: String,
     },
+    /// Set the public and private IPs shown for a node in the monitor.
+    NodeIps {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        public_ip: Option<IpAddr>,
+        #[arg(long)]
+        private_ip: Option<IpAddr>,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
 enum Scope {
     List,
     Issue,
+    Monitor,
+    Manage,
 }
 
 #[derive(Subcommand)]
@@ -105,6 +118,9 @@ enum AgentCommand {
         advertise: Option<String>,
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Private-only bind and advertised address used by the dashboard's public switch.
+        #[arg(long, value_name = "PRIVATE_IP:PORT")]
+        private_listen: Option<SocketAddr>,
         #[command(flatten)]
         backend: BackendOptions,
     },
@@ -220,11 +236,18 @@ async fn main() -> Result<()> {
                 let scope = match scope {
                     Scope::List => "list",
                     Scope::Issue => "issue",
+                    Scope::Monitor => "monitor",
+                    Scope::Manage => "manage",
                 };
                 println!("{}", control::create_client_token(&db, scope)?);
             }
             ServerCommand::RevokeToken { token } => control::revoke_client_token(&db, &token)?,
             ServerCommand::RevokeNode { node } => control::revoke_node(&db, &node)?,
+            ServerCommand::NodeIps {
+                node,
+                public_ip,
+                private_ip,
+            } => control::set_node_ips(&db, &node, public_ip, private_ip)?,
         },
         Role::Agent { command } => match command {
             AgentCommand::Run {
@@ -234,6 +257,7 @@ async fn main() -> Result<()> {
                 invite,
                 advertise,
                 listen,
+                private_listen,
                 backend,
             } => {
                 agent::run(agent::Options {
@@ -242,6 +266,7 @@ async fn main() -> Result<()> {
                     ca,
                     advertise,
                     listen,
+                    private_listen,
                     invite,
                     backend: backend.into_backend().await?,
                 })

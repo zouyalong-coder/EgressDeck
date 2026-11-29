@@ -1,91 +1,234 @@
 # EgressDeck
 
-为团队脚本管理一组自建 SOCKS5 出口。管理服务 **S** 登记节点、收取心跳并签发短期凭证。节点 **A** 运行 agent，由 agent 监管部署方安装的代理后端。调用方 **C** 先查询 S，再通过 TLS 直连选中的 A。目标服务看到的是 A 实际使用的公网出口 IP。要有多个出口 IP，部署时需要给不同节点安排不同的公网出口。
+EgressDeck 管理一组自建 SOCKS5 出口。调用方通过 HTTPS 向管理服务查询可用节点和申请短期凭证，然后通过 TLS 直连选中的代理节点。目标服务看到该节点实际使用的公网出口 IP。
 
-## 构建
+- [部署管理服务和节点](#部署)
+- [让客户端使用代理](#客户端接入)
+- [运行管理与维护](#运行管理与维护)
+
+## 部署
+
+下例用 `POOL_URL` 表示管理服务地址，用 `east` 表示节点 ID。将示例中的域名、端口、私网 IP 和证书路径换成你的部署值。启用管理页后，页面里的接入命令会自动填入浏览器当前使用的管理服务地址和节点实际发布的入口。
+
+| 角色 | 需要安装 | 网络与监听 |
+| --- | --- | --- |
+| 管理服务 | EgressDeck | HTTPS，示例用 TCP 8443。代理节点和调用方都需要能访问。 |
+| 代理节点 | EgressDeck、GOST | SOCKS5 over TLS，示例用公网 TCP 9443，按需另设内网端口。 |
+| 调用方 | CLI 配合 GOST，或 Python SDK，或支持 SOCKS5 over TLS 的客户端 | 能访问管理服务，以及所选节点发布的 IP 或域名和端口。 |
+
+管理服务与代理节点可以在同一台机器上，分别使用不同的端口。为每台代理机器使用一个固定的节点 ID。需要不同的公网出口时，为节点安排相应的公网出站地址。
+
+### 1. 安装程序
+
+从仓库根目录构建，并将生成的二进制文件安装到相应机器。不同操作系统或架构使用对应的构建产物。
 
 ```sh
 cargo build --release --locked
+sudo install -m 0755 target/release/egressdeck /usr/local/bin/egressdeck
 ```
 
-将 `target/release/egressdeck` 放到 S、A 和使用 CLI 的 C 的 `PATH`。A 的 agent 和 C 的 `client proxy`、`client probe` 命令需要 [GOST v3.3.3 或更新的 v3 稳定版](https://github.com/go-gost/gost/releases)，也可以使用符合下方接口的代理适配器。GOST 可以通过 `--gost /path/to/gost` 指定。S 只需要 EgressDeck。
+在运行 agent 或使用 CLI 的 `probe`、`proxy` 命令的机器上，安装 [GOST v3.3.3 或更新的 v3 稳定版](https://github.com/go-gost/gost/releases)。将 `gost` 放入 `PATH`，或通过 `--gost /path/to/gost` 指定。仅运行管理服务、执行 `client list` 或使用 Python SDK 时，所用机器无需安装 GOST。
 
-## 启动管理服务和节点
+### 2. 启动管理服务
 
-在 S 上准备覆盖管理服务域名或 IP 的 HTTPS 证书及私钥。让 A 和 C 信任该证书的签发者。若团队使用自己的 CA，在 A 和 C 设置 `EGRESSDECK_CA=/path/to/ca.pem`，或传 `--ca /path/to/ca.pem`。
+准备服务端 PEM 证书及私钥。证书的 SAN 应覆盖节点和调用方所用的管理服务域名或 IP。使用团队自签 CA 时，将 CA 证书分发给需要访问管理服务的节点、调用方和浏览器。
 
-在 S 上设置 `EGRESSDECK_DB`，用同一个系统账户运行服务和管理命令。SQLite 文件包含节点签发密钥，请将它和备份保存在该账户的私有目录中。
+以下命令在管理服务器上，以运行服务的系统账户执行。选择该账户可写的私有目录作为数据库位置。启动服务和执行管理命令时使用同一个数据库。
 
 ```sh
 export EGRESSDECK_DB="$HOME/.egressdeck/server.sqlite"
-egressdeck server serve --listen 0.0.0.0:8443 --cert server.pem --key server-key.pem
+export POOL_URL='https://pool.example.com:8443'
+
+egressdeck server serve --listen 0.0.0.0:8443 \
+  --cert /etc/egressdeck/server.pem \
+  --key /etc/egressdeck/server-key.pem
 ```
 
-在 S 上另开终端，使用同一个数据库为每台节点生成入池命令。下面的命令会打印一条可直接在 A 上执行的命令，令牌有效期 10 分钟。
+云安全组和主机防火墙应允许节点及调用方访问管理服务的 TCP 8443。如果修改端口，同时更新 `--listen`、安全组或防火墙规则，以及客户端使用的 HTTPS 地址。
+
+### 3. 让代理节点入池
+
+在管理服务器上另开终端，设置同一个 `EGRESSDECK_DB`，再为每台代理机器生成入池命令。邀请有效期为 10 分钟。
 
 ```sh
+export EGRESSDECK_DB="$HOME/.egressdeck/server.sqlite"
+export POOL_URL='https://pool.example.com:8443'
+
 egressdeck server invite --node east \
-  --server https://pool.example.com:8443 --advertise east.example.com:1080
+  --server "$POOL_URL" --advertise east.example.com:9443
 ```
 
-`--advertise` 是 C 能直接访问的地址，接受域名、IPv4 或带方括号的 IPv6。A 默认监听与该地址相同的端口，必要时在入池命令末尾添加 `--listen 0.0.0.0:1080`。A 会生成包含对外地址的节点证书，并将私钥和节点凭证保存在本地私有状态目录中。节点证书有效期为一年。更换地址、状态丢失或需要换证时，在 S 吊销旧节点并生成新入池命令，再使用新的 `--state-dir` 入池。
+把输出的 `agent run` 命令复制到代理机器执行。首次运行时，请追加一个固定的 `--state-dir`，例如 `--state-dir "$HOME/.egressdeck/east"`。先用 `mkdir -p "$HOME/.egressdeck"` 创建上级目录，再执行入池命令。使用私有 CA 时，在代理机器上先设置 `EGRESSDECK_CA=/path/to/ca.pem`，或在命令末尾追加 `--ca /path/to/ca.pem`。
 
-部署后可由系统服务启动 S 和 A。A 已入池时可直接恢复已保存的身份，证书和监听配置。自定义后端路径仍由启动参数或环境变量指定。
+- `--advertise` 指定调用方能直连的代理入口，接受域名、IPv4 或带方括号的 IPv6。代理节点会以发布的主机名或 IP 生成节点证书。
+- `--listen` 默认监听发布地址所用的端口。若云平台将公网 IP 或端口映射到节点网卡，可追加 `--listen 0.0.0.0:9443` 或绑定节点实际拥有的地址及映射端口。
+- 需要在管理页关闭公网入口时，首次入池就追加 `--private-listen 10.20.0.11:1080`。使用节点实际拥有的内网 IP，内网和公网监听端口需不同。
+- 允许调用方访问已发布代理端口的 TCP 入站。使用内网入口时，调用方需要对应的内网路由。当前版本需要可达的 TCP 入口，暂无 NAT 打洞支持。
+- 同一管理服务可以有内网和公网访问地址。入池命令的 `--server` 可使用节点能访问的内网 HTTPS 地址，客户端环境变量则填客户端能访问的管理服务地址。证书需覆盖各自的访问名称。
+
+节点之后使用同一个状态目录启动，沿用已保存的身份、证书和监听配置。
 
 ```sh
-egressdeck agent run --state-dir .egressdeck-agent
+egressdeck agent run --state-dir "$HOME/.egressdeck/east"
 ```
 
-## 让脚本使用代理
+### 4. 打开管理页并检查节点
 
-在 S 上各生成一个查询令牌和签发令牌，为每个需要独立撤销的调用方分别发放。将它们存入 C 上脚本使用的密钥存储，再通过环境变量传给 CLI。
+在管理服务器上用同一个数据库签发监控令牌。
+
+```sh
+egressdeck server token monitor
+```
+
+在信任管理服务证书的浏览器中打开 `https://pool.example.com:8443/admin`，输入令牌。确认节点显示「可用」，然后点击顶部「客户端接入」。在弹窗里选择节点，即可查看当前发布地址并复制 CLI、Python SDK 或 HTTPS API 示例。
+
+可在管理服务器上填写节点列表的公网和内网 IP。先将 `NODE_PUBLIC_IP` 和 `NODE_PRIVATE_IP` 设为这台节点的实际地址。只有其中一种 IP 时可省略另一项。
+
+```sh
+egressdeck server node-ips --node east \
+  --public-ip "$NODE_PUBLIC_IP" --private-ip "$NODE_PRIVATE_IP"
+```
+
+`node-ips` 用于填写列表里的 IP 信息。调用方仍连接节点实际发布的入口。
+
+### 5. 设置开机启动
+
+Linux 使用 systemd 时，可以按下例配置。创建专用的 `egressdeck` 系统账户，使它能读取所需证书和私钥，并读写自己的状态目录。用实际路径替换下面的示例值，从前台切换到 systemd 时，先结束前台实例，确保 `--db` 和 `--state-dir` 指向已在使用的文件或目录。管理命令使用同一账户和数据库。
+
+在管理服务器上保存为 `/etc/systemd/system/egressdeck-server.service`。
+
+```ini
+[Unit]
+Description=EgressDeck management
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=egressdeck
+ExecStart=/usr/local/bin/egressdeck server --db /var/lib/egressdeck/server.sqlite serve --listen 0.0.0.0:8443 --cert /etc/egressdeck/server.pem --key /etc/egressdeck/server-key.pem
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+在代理节点上保存为 `/etc/systemd/system/egressdeck-agent.service`。使用首次入池时的状态目录，已入池的服务凭保存的身份启动。
+
+```ini
+[Unit]
+Description=EgressDeck node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=egressdeck
+ExecStart=/usr/local/bin/egressdeck agent run --state-dir /var/lib/egressdeck/east --gost /usr/local/bin/gost
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+保存后在各自机器上执行 `sudo systemctl daemon-reload`。管理服务器运行 `sudo systemctl enable --now egressdeck-server.service`，代理节点运行 `sudo systemctl enable --now egressdeck-agent.service`。
+
+## 客户端接入
+
+部署方在管理服务器上使用同一个数据库，为调用方分别签发查询和签发令牌。每个调用方可使用独立的一对令牌，便于单独撤销。
 
 ```sh
 egressdeck server token list
 egressdeck server token issue
 ```
 
-在 C 配置 `EGRESSDECK_SERVER`、`EGRESSDECK_LIST_TOKEN`、`EGRESSDECK_ISSUE_TOKEN`，必要时配置 `EGRESSDECK_CA`。
+在调用方设置以下环境变量。管理页的「客户端接入」已填入当前部署地址，可以复制后将令牌占位符替换为部署方发放的值。实际令牌建议由脚本的密钥存储提供。
+
+```sh
+export EGRESSDECK_SERVER='https://pool.example.com:8443'
+export EGRESSDECK_LIST_TOKEN='替换为 list 令牌'
+export EGRESSDECK_ISSUE_TOKEN='替换为 issue 令牌'
+# 使用私有 CA 时，取消下一行注释并填写本机路径
+# export EGRESSDECK_CA='/path/to/ca.pem'
+```
+
+### 命令行与本地 SOCKS5
 
 ```sh
 egressdeck client list
-egressdeck client probe --node east --url https://health.example.com/ip
+egressdeck client probe --node east --url https://ifconfig.me/ip
+```
+
+`client list` 返回当前可用节点及其代理入口。`client probe` 通过指定节点访问 HTTPS 目标，输出节点 ID、HTTP 状态码和最多 4 KiB 的响应。上例返回目标服务看到的出口 IP，也可将 URL 换成你的公网 HTTPS 检查地址。探测目标使用另一套私有 CA 时，可给 `client probe` 添加 `--target-ca`。
+
+如果应用需要标准 SOCKS5 代理，在调用方启动本地监听。1080 被占用时，可在 `--listen` 中换一个回环端口。
+
+```sh
 egressdeck client proxy --node east --listen 127.0.0.1:1080
 ```
 
-- `list` 返回可用节点的 JSON 数组。脚本可按节点 ID 自行选择。
-- `probe` 通过选定的节点请求团队指定的公网 HTTPS 地址，输出节点 ID、状态码和最多 4 KiB 的响应。若检查地址回显来源 IP，可分别探测两个节点并比较响应。
-- `proxy` 前台监管本地代理，在标准输出写出一行 JSON，包含 `proxy_url` 和凭证到期时间 `expires_at`（Unix 秒）。把该 URL 传给脚本的 SOCKS5 配置，或用 `curl --proxy "$PROXY_URL" https://health.example.com/ip`。其中的 `socks5h` 会把目标域名交给 A 解析。URL 含本地临时凭证，请避免写入公开日志。
-
-每组代理凭证签发后 5 分钟内可建立多条连接。到期后已有连接可以自然结束。S 暂时失联时，A 仍能校验尚未到期的凭证。A 定期检查本地代理是否能完成 TLS 和 SOCKS5 认证。S 在最后一次心跳约 30 秒后摘除失联节点。
+保持这个命令运行，将输出 JSON 中的 `proxy_url` 设为应用的代理 URL。也可以在另一个终端用 `curl` 验证。
 
 ```sh
-egressdeck server revoke-node --node east
-egressdeck server revoke-token    # 通过 EGRESSDECK_REVOKE_TOKEN 提供要撤销的令牌
+PROXY_URL='替换为 JSON 中的 proxy_url'
+curl -fsS --proxy "$PROXY_URL" https://ifconfig.me/ip
 ```
 
-吊销节点会立即停止发现和签发。A 收到下次心跳响应后拒绝该节点的新代理认证。吊销调用方令牌会使其后续查询或签发请求失败，已签出的短期代理凭证仍按各自的到期时间失效。
+`socks5h` 代理 URL 会把目标域名交给节点解析。该 URL 包含本地临时凭证，请存放在调用方自己的进程环境中。
 
-## SDK
+### Python SDK
 
-在仓库根目录运行 `python -m pip install ./sdks/python` 安装 Python SDK。环境配置和调用示例见 [Python SDK 文档](sdks/python/README.md)。
+需要 Python 3.10 或更新版本。在仓库根目录执行 `python -m pip install ./sdks/python`。设置上方环境变量，再按 [Python SDK 文档](sdks/python/README.md) 或管理页的 Python 示例选择节点。SDK 会自动查询节点证书、申请代理凭证并直连节点。
 
-## 用 HTTPS API 集成
+### HTTPS API
 
-使用 `Authorization: Bearer <token>`。所有返回时间使用 Unix 秒。
+HTTP 请求使用 `Authorization: Bearer <token>`。所有返回时间使用 Unix 秒。下例沿用上方的环境变量。
+
+```sh
+curl -fsS -H "Authorization: Bearer $EGRESSDECK_LIST_TOKEN" \
+  "$EGRESSDECK_SERVER/v1/nodes"
+
+curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_ISSUE_TOKEN" \
+  "$EGRESSDECK_SERVER/v1/nodes/east/grants"
+```
+
+管理服务使用私有 CA 时，为 `curl` 请求添加 `--cacert "$EGRESSDECK_CA"`。
 
 | 方法和路径 | 令牌权限 | 响应 |
 | --- | --- | --- |
-| `GET /v1/nodes` | `list` | 节点数组。每项包含 `id`、`address`（`HOST:PORT`）、`protocol`、`certificate_pem`。 |
-| `POST /v1/nodes/{id}/grants` | `issue` | SOCKS5 的 `username`、`password`、`expires_at`。 |
+| `GET /v1/nodes` | `list` | 节点数组。每项包含 `id`、`address`、`protocol`、`certificate_pem`。 |
+| `POST /v1/nodes/{id}/grants` | `issue` | SOCKS5 的 `username`、`password` 和 `expires_at`。 |
 
-API 调用方自行接入代理时，用查询结果中的证书校验所连 A 的 TLS 证书与地址，并在 TLS 内进行标准 SOCKS5 用户名密码认证。需要普通 SOCKS5 客户端兼容时，可用本地 `client proxy` 命令。
+直接接入时，通过 `address` 建立到所选节点的 TLS 连接，用 `certificate_pem` 校验节点证书及发布的主机名或 IP，然后在 TLS 连接内执行 SOCKS5 用户名密码认证。代理节点当前支持 TCP CONNECT。
+
+每组代理凭证可在签发后的 5 分钟内建立多条连接，到期时已建立的连接可以自然结束。CLI 的 `client proxy` 或 Python 的 HTTP 客户端需要获取新凭证时，重新启动对应的命令或客户端。管理服务暂时失联时，节点仍能校验尚未到期的凭证。
+
+## 运行管理与维护
+
+### 公网入口开关
+
+首次入池配置过 `--private-listen` 的 GOST 节点可在管理页切换公网入口。使用 `egressdeck server token manage` 签发管理令牌，登录后操作。关闭公网会结束该入口的现有连接，节点随后发布内网入口，并继续校验 TLS 和短期凭证。页面显示「切换中」，直到节点确认新入口。重新开启公网后，调用方可再次使用公网入口。安全组和防火墙端口规则由部署方配置。
+
+### 心跳与流量
+
+管理页每 5 秒刷新，支持按节点名、地址和状态筛选。节点定期上报心跳。管理服务在最后一次心跳约 30 秒后将节点标记为离线，并从可用节点列表移除。
+
+GOST 节点报告当前连接数、累计连接数、累计上传下载和最近 5 分钟上传下载。统计以成功建立的代理会话为准。节点将收到的会话统计写入状态目录的 `traffic.sqlite`，重启后继续计数。升级时先更新管理服务，旧版最后一次保存的累计值会接续到新统计。节点离线或撤销后，管理页可查看最后保存的累计值及采样时间。
+
+监控集成可用 `monitor` 令牌请求 `GET /v1/admin/nodes`。`server_time`、`last_seen_at` 和 `connections.sampled_at` 使用 Unix 秒。累计字节见 `connections.upload_bytes` 和 `connections.download_bytes`，最近 5 分钟字节见 `connections.recent_traffic`。
+
+### 吊销、更换地址与备份
+
+```sh
+egressdeck server revoke-node --node east
+egressdeck server revoke-token
+```
+
+执行 `revoke-token` 前通过 `EGRESSDECK_REVOKE_TOKEN` 提供将被撤销的令牌。吊销节点会停止发现和签发。节点收到后续心跳响应后拒绝新代理认证。吊销调用方令牌会禁止相应的后续查询或签发，已签出的代理凭证仍按各自的到期时间失效。
+
+节点证书有效期为一年。需要变更发布地址、替换身份或换证时，在管理服务器吊销旧节点，沿用节点 ID 生成新邀请，再使用新状态目录入池。更换身份相当于替换节点，累计统计从新身份开始。常规重启和升级继续使用原数据库和原状态目录。备份时保留管理数据库及各节点的整个状态目录，它们包含节点凭证、私钥和统计数据。
 
 ## 接入其他代理后端
 
-在 A 或 C 使用 `--adapter /path/to/executable`。EgressDeck 传入一个角色参数 `node` 或 `client`，并将 `EGRESSDECK_CONTEXT` 指向仅当前用户可访问的 JSON 文件。适配器以前台模式运行，若需要派生代理进程，在 Unix 上可用 `exec` 让工具直接监管实际服务进程。
+在节点或 CLI 调用方使用 `--adapter /path/to/executable`。EgressDeck 传入一个角色参数 `node` 或 `client`，并将 `EGRESSDECK_CONTEXT` 指向仅当前用户可访问的 JSON 文件。适配器以前台模式运行，若需要派生代理进程，在 Unix 上可用 `exec` 让工具直接监管实际服务进程。
 
-- `node` 上下文包含 `listen`、`certificate`、`private_key`、`auth_url`、`resolver_url` 和 `destination_policy`。后端监听 SOCKS5 over TLS，每次认证以 JSON `{ "username": "...", "password": "..." }` POST 到 `auth_url`。只在收到 `ok: true` 后允许代理。TCP CONNECT 目标仅限公网。对域名，POST `{ "host": "...", "network": "ip" }` 到 `resolver_url`。后端应连接返回的已校验 IP，解析失败时拒绝请求。字面 IP 也必须符合公网地址策略。
-- `client` 上下文包含 `listen`、`address`、`server_name`、`certificate`、`username`、`password`、`local_username`、`local_password`。后端在本地回环端口提供标准 SOCKS5，使用本地凭证认证脚本，使用上游凭证经 TLS 连接 A，并校验节点证书和名称。
-
-内置 GOST 适配器与外部代理进程对接。首版支持 SOCKS5 TCP CONNECT。节点使用所在机器的网络和公网出口。
+- `node` 上下文包含 `listen`、`certificate`、`private_key`、`auth_url`、`resolver_url` 和 `destination_policy`。后端监听 SOCKS5 over TLS，每次认证以 JSON `{"username":"...","password":"..."}` POST 到 `auth_url`。只在收到 `ok: true` 后允许代理。对域名，POST `{"host":"...","network":"ip"}` 到 `resolver_url`。后端应连接返回的已校验地址，解析失败时拒绝请求。字面 IP 也必须符合公网地址策略。
+- `client` 上下文包含 `listen`、`address`、`server_name`、`certificate`、`username`、`password`、`local_username`、`local_password`。后端在本地回环端口提供标准 SOCKS5，使用本地凭证认证脚本，使用上游凭证经 TLS 连接节点，并校验节点证书和名称。

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url};
+use rusqlite::{Connection, OpenFlags};
 use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -121,6 +122,55 @@ pub fn private_temp_dir(prefix: &str, parent: Option<&Path>) -> Result<tempfile:
     })
 }
 
+pub(crate) fn open_db(path: &Path) -> Result<Connection> {
+    let file_name = path.file_name().context("expected a database filename")?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = parent.canonicalize()?.join(file_name);
+    let metadata = std::fs::symlink_metadata(&path).context("inspect database path")?;
+    anyhow::ensure!(metadata.is_file(), "database path must be a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "database permissions must allow access only to the owner"
+        );
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .with_context(|| format!("open database {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
+
+pub(crate) fn create_db(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create database directory {}", parent.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
+    }
+    open_db(path)
+}
+
 pub fn secure_write(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -216,6 +266,13 @@ pub async fn tls_socks_readiness(
         "backend accepted a loopback destination"
     );
     Ok(())
+}
+
+pub fn private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
 }
 
 pub fn public_ip(ip: IpAddr) -> bool {
