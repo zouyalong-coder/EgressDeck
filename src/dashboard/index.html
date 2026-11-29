@@ -111,8 +111,8 @@
             <p id="access-unavailable" class="guide-help" role="status" hidden>当前网络没有可用的代理入口。</p>
           </div>
 
-          <div id="access-methods" hidden>
-            <details name="access-method" open>
+          <div>
+            <details id="access-cli-method" name="access-method" open hidden>
               <summary>命令行与本地 SOCKS5</summary>
               <p class="guide-help">在调用方安装 EgressDeck 和 GOST。设置上方环境变量后运行以下命令验证出口 IP。</p>
               <div class="snippet">
@@ -128,7 +128,19 @@
             <details name="access-method">
               <summary>Python SDK</summary>
               <p class="guide-help">在仓库根目录运行 <code>python -m pip install ./sdks/python</code>，再设置上方环境变量。SDK 直接建立到节点的 TLS 代理连接。</p>
-              <div class="snippet">
+              <div class="guide-node">
+                <label for="access-python-strategy">节点选择方式</label>
+                <select id="access-python-strategy">
+                  <option value="random" selected>随机（默认）</option>
+                  <option value="round_robin">轮询</option>
+                  <option value="fixed">指定节点</option>
+                </select>
+              </div>
+              <div id="access-python-node-field" class="guide-node" hidden>
+                <label for="access-python-node">指定节点</label>
+                <select id="access-python-node"></select>
+              </div>
+              <div id="access-python-snippet" class="snippet">
                 <div class="snippet-toolbar">
                   <h3>通过所选节点发起请求</h3>
                   <button type="button" data-copy="access-python" data-label="Python 示例" aria-label="复制 Python 示例">复制</button>
@@ -137,7 +149,7 @@
               </div>
             </details>
 
-            <details name="access-method">
+            <details id="access-api-method" name="access-method" hidden>
               <summary>HTTPS API</summary>
               <p class="guide-help">查询节点后，使用返回的 <code>certificate_pem</code> 校验节点 TLS，在 TLS 内用签发的短期用户名和密码完成 SOCKS5 认证。管理服务使用私有 CA 时，为 <code>curl</code> 加上 <code>--cacert "$EGRESSDECK_CA"</code>。</p>
               <div class="snippet">

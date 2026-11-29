@@ -187,21 +187,65 @@ setGuideText("access-env", [
   "# export EGRESSDECK_CA='/path/to/ca.pem'",
 ].join("\n"));
 
+function updateNodeOptions(selector, ids) {
+  if (selector.options.length === ids.length &&
+      ids.every((id, index) => selector.options[index].value === id)) return;
+  const selected = selector.value;
+  selector.replaceChildren(...ids.map((id) => new Option(id || "请选择节点", id)));
+  if (ids.includes(selected)) selector.value = selected;
+}
+
+function renderPythonGuide() {
+  const strategy = element("access-python-strategy").value;
+  const fixed = strategy === "fixed";
+  const roundRobin = strategy === "round_robin";
+  const nodeId = element("access-python-node").value;
+  element("access-python-node-field").hidden = !fixed;
+  element("access-python-snippet").hidden = fixed && !nodeId;
+  if (fixed && !nodeId) {
+    setGuideText("access-python", "");
+    return;
+  }
+
+  const strategyArgument = roundRobin ? 'strategy="round_robin"' : "";
+  const lines = ["from egressdeck import Client", "", `with Client.from_env(${strategyArgument}) as pool:`];
+  if (fixed) {
+    lines.push(
+      "    node = next(",
+      `        (item for item in pool.list_nodes() if item.id == ${JSON.stringify(nodeId)}),`,
+      "        None,",
+      "    )",
+      "    if node is None:",
+      '        raise RuntimeError("节点当前不可用")',
+    );
+  }
+  if (roundRobin) lines.push("    for _ in range(2):");
+  const indent = roundRobin ? "        " : "    ";
+  lines.push(
+    `${indent}with pool.http_client(${fixed ? "node" : ""}) as http:`,
+    `${indent}    response = http.get(${JSON.stringify(probeUrl)})`,
+    `${indent}    response.raise_for_status()`,
+    `${indent}    print(response.text.strip())`,
+  );
+  setGuideText("access-python", lines.join("\n"));
+}
+
 function renderAccessGuide() {
   const selector = element("access-node");
+  const pythonNode = element("access-python-node");
   const nodes = snapshot.nodes.filter((node) => node.client_address);
-  if (selector.options.length !== nodes.length ||
-      nodes.some((node, index) => selector.options[index].value !== node.id)) {
-    const selected = selector.value;
-    selector.replaceChildren(...nodes.map((node) => new Option(node.id, node.id)));
-    if (nodes.some((node) => node.id === selected)) selector.value = selected;
-  }
+  const ids = nodes.map((node) => node.id);
+  updateNodeOptions(selector, ids);
+  updateNodeOptions(pythonNode, ["", ...ids]);
+  pythonNode.disabled = !nodes.length;
+  renderPythonGuide();
 
   const node = nodes.find((candidate) => candidate.id === selector.value);
   selector.disabled = !node;
   element("access-unavailable").hidden = Boolean(node);
   element("access-endpoint").hidden = !node;
-  element("access-methods").hidden = !node;
+  element("access-cli-method").hidden = !node;
+  element("access-api-method").hidden = !node;
   if (!node) return;
 
   const privateEntry = node.client_address !== node.address || node.exposure?.public_active === false;
@@ -214,18 +258,6 @@ function renderAccessGuide() {
     "",
     "# 如需本地 SOCKS5 代理，取消下一行注释",
     "# egressdeck client proxy --node " + nodeId + " --listen 127.0.0.1:1080",
-  ].join("\n"));
-  setGuideText("access-python", [
-    "from egressdeck import Client",
-    "",
-    "with Client.from_env() as pool:",
-    "    node = next((item for item in pool.list_nodes() if item.id == " + JSON.stringify(node.id) + "), None)",
-    "    if node is None:",
-    "        raise RuntimeError(\"节点当前不可用\")",
-    "    with pool.http_client(node) as http:",
-    "        response = http.get(" + JSON.stringify(probeUrl) + ")",
-    "        response.raise_for_status()",
-    "        print(response.text.strip())",
   ].join("\n"));
   setGuideText("access-api", [
     'curl -fsS -H "Authorization: Bearer $EGRESSDECK_LIST_TOKEN" \\',
@@ -264,6 +296,8 @@ function signOut(message = "") {
   element("search").value = "";
   element("status-filter").value = "all";
   element("access-node").replaceChildren();
+  element("access-python-strategy").value = "random";
+  element("access-python-node").replaceChildren();
   notice("login-error", message);
   notice("refresh-error", "");
   notice("exposure-error", "");
@@ -347,6 +381,12 @@ element("access-node").addEventListener("change", () => {
   notice("copy-status", "");
   renderAccessGuide();
 });
+for (const id of ["access-python-strategy", "access-python-node"]) {
+  element(id).addEventListener("change", () => {
+    notice("copy-status", "");
+    renderPythonGuide();
+  });
+}
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const code = element(button.dataset.copy);

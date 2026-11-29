@@ -84,7 +84,7 @@ egressdeck agent run --state-dir "$HOME/.egressdeck/east"
 egressdeck server token monitor
 ```
 
-在信任管理服务证书的浏览器中打开 `https://pool.example.com:8443/admin`，输入令牌。确认节点显示「可用」，然后点击顶部「客户端接入」。在弹窗里选择节点，即可查看当前发布地址并复制 CLI、Python SDK 或 HTTPS API 示例。
+在信任管理服务证书的浏览器中打开 `https://pool.example.com:8443/admin`，输入令牌。确认节点显示「可用」，然后点击顶部「客户端接入」。选中可用节点可查看当前代理入口并复制 CLI 或 HTTPS API 示例。Python SDK 区块默认显示随机选取的示例，也可切换到轮询或指定节点，再复制对应代码。
 
 可在管理服务器上填写节点列表的公网和内网 IP。先将 `NODE_PUBLIC_IP` 和 `NODE_PRIVATE_IP` 设为这台节点的实际地址。只有其中一种 IP 时可省略另一项。
 
@@ -181,7 +181,7 @@ curl -fsS --proxy "$PROXY_URL" https://ifconfig.me/ip
 
 ### Python SDK
 
-需要 Python 3.10 或更新版本。在仓库根目录执行 `python -m pip install ./sdks/python`。设置上方环境变量，再按 [Python SDK 文档](sdks/python/README.md) 或管理页的 Python 示例选择节点。SDK 会自动查询节点证书、申请代理凭证并直连节点。
+需要 Python 3.10 或更新版本。在仓库根目录执行 `python -m pip install ./sdks/python`。设置上方环境变量后，用 `Client.from_env()` 创建 SDK 客户端。调用 `pool.http_client()` 时默认随机选择可用节点，通过 `Client.from_env(strategy="round_robin")` 可开启轮询。SDK 会自动获取所选节点的证书、申请代理凭证并直连节点。固定节点的用法见管理页的 Python 示例或 [Python SDK 文档](sdks/python/README.md)。
 
 ### HTTPS API
 
