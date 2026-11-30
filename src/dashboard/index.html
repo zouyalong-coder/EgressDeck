@@ -52,7 +52,12 @@
         <div class="revoked"><dt>已撤销</dt><dd id="count-revoked">0</dd></div>
       </dl>
 
-      <section class="table-panel" aria-labelledby="nodes-title">
+      <div class="stats-view" role="group" aria-label="统计口径">
+        <button id="view-nodes" type="button" aria-controls="nodes-panel" aria-pressed="true">按节点</button>
+        <button id="view-usage" type="button" aria-controls="usage-panel" aria-pressed="false">按令牌</button>
+      </div>
+
+      <section id="nodes-panel" class="table-panel" aria-labelledby="nodes-title">
         <div class="table-toolbar">
           <h2 id="nodes-title">节点列表 <span id="result-count" class="muted"></span></h2>
           <div class="filters">
@@ -83,6 +88,28 @@
         <p id="empty" class="empty" hidden></p>
       </section>
       <p id="metric-note" class="footnote">连接和流量仅统计成功建立的代理会话。累计值在重启后继续计数。</p>
+
+      <section id="usage-panel" class="table-panel" aria-labelledby="usage-title" hidden>
+        <div class="table-toolbar">
+          <h2 id="usage-title">客户端令牌用量</h2>
+          <p id="usage-coverage" class="guide-help"></p>
+        </div>
+        <p id="usage-error" class="notice" role="status" hidden></p>
+        <div id="usage-table" class="table-scroll" tabindex="0" role="region" aria-labelledby="usage-title" hidden>
+          <table aria-describedby="usage-note">
+            <thead>
+              <tr>
+                <th scope="col">令牌名称 / 编号</th><th scope="col">状态</th>
+                <th scope="col">当前连接</th><th scope="col">累计连接</th>
+                <th scope="col">累计上传</th><th scope="col">累计下载</th>
+              </tr>
+            </thead>
+            <tbody id="usage-rows"></tbody>
+          </table>
+        </div>
+        <p id="usage-empty" class="empty" role="status" hidden></p>
+      </section>
+      <p id="usage-note" class="footnote" hidden>从节点开始按令牌上报时累计。当前连接只包含近期上报的可用节点。</p>
       <p id="schedule" class="footnote"></p>
 
       <dialog id="client-tokens" class="access-guide token-dialog" aria-labelledby="client-tokens-title">

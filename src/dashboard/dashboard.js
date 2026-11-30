@@ -15,6 +15,7 @@ const clientTokensDialog = element("client-tokens");
 let token = "";
 let snapshot = null;
 let request = null;
+let usageRequest = null;
 let tokenRequest = null;
 let clientTokens = null;
 let shownClient = null;
@@ -168,6 +169,84 @@ function renderRows() {
   element("node-rows").replaceChildren(...nodes.map(nodeRow));
   element("result-count").textContent = `${number.format(nodes.length)} / ${number.format(snapshot.nodes.length)}`;
   notice("empty", nodes.length ? "" : snapshot.nodes.length ? "没有符合筛选条件的节点。" : "暂无已登记的节点。");
+}
+
+function showUsageView(active) {
+  element("view-nodes").setAttribute("aria-pressed", String(!active));
+  element("view-usage").setAttribute("aria-pressed", String(active));
+  element("nodes-panel").hidden = active;
+  element("metric-note").hidden = active;
+  element("usage-panel").hidden = !active;
+  element("usage-note").hidden = !active;
+  if (active) refreshUsage();
+  else {
+    usageRequest?.abort();
+    usageRequest = null;
+  }
+}
+
+function renderUsage(data) {
+  const { reporting_nodes: reporting, ready_nodes: ready, clients } = data;
+  element("usage-coverage").textContent = `可用节点上报 ${number.format(reporting)} / ${number.format(ready)}`;
+  const rows = [...clients].sort((a, b) => b.total - a.total || a.id.localeCompare(b.id));
+  element("usage-rows").replaceChildren(...rows.map((client) => {
+    const row = document.createElement("tr");
+    const name = document.createElement("th");
+    name.scope = "row";
+    name.textContent = client.name ?? "未命名令牌";
+    const id = document.createElement("span");
+    id.className = "address";
+    id.textContent = client.id.slice(0, 8);
+    name.append(id);
+    row.append(name);
+    const badge = document.createElement("span");
+    badge.className = `badge ${client.revoked ? "revoked" : "ready"}`;
+    badge.textContent = client.revoked ? "已吊销" : "有效";
+    addCell(row, "").append(badge);
+    const tracked = reporting > 0 || client.total > 0;
+    addCell(row, client.current === null ? "—" : number.format(client.current), "count");
+    addCell(row, tracked ? number.format(client.total) : "—", "count");
+    showBytes(addCell(row, "", "count"), tracked ? client.upload_bytes : null);
+    showBytes(addCell(row, "", "count"), tracked ? client.download_bytes : null);
+    return row;
+  }));
+  element("usage-table").hidden = !rows.length;
+  notice("usage-empty", rows.length ? "" : "暂无客户端令牌。");
+}
+
+async function refreshUsage() {
+  if (!token || usageRequest || element("usage-panel").hidden) return;
+  const controller = new AbortController();
+  usageRequest = controller;
+  const timer = setTimeout(() => controller.abort(), 8000);
+  if (element("usage-table").hidden) notice("usage-empty", "正在读取令牌用量…");
+  try {
+    const response = await fetch("/v1/admin/client-usage", {
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (usageRequest !== controller || element("usage-panel").hidden) return;
+    if (response.status === 401 || response.status === 403) {
+      signOut("管理令牌无效或已撤销，请重新登录。");
+      return;
+    }
+    if (!response.ok) throw new Error("Token usage request failed");
+    const data = await response.json();
+    if (usageRequest !== controller || element("usage-panel").hidden) return;
+    renderUsage(data);
+    notice("usage-error", "");
+  } catch {
+    if (usageRequest === controller && !element("usage-panel").hidden) {
+      notice("usage-empty", "");
+      notice("usage-error", "未能刷新令牌用量。");
+    }
+  } finally {
+    clearTimeout(timer);
+    if (usageRequest === controller) usageRequest = null;
+  }
 }
 
 function shellQuote(value) {
@@ -500,6 +579,12 @@ function signOut(message = "") {
   clearClientTokens();
   request?.abort();
   request = null;
+  showUsageView(false);
+  element("usage-rows").replaceChildren();
+  element("usage-table").hidden = true;
+  element("usage-coverage").textContent = "";
+  notice("usage-error", "");
+  notice("usage-empty", "");
   element("node-rows").replaceChildren();
   element("dashboard").hidden = true;
   element("sign-out").hidden = true;
@@ -519,6 +604,7 @@ function signOut(message = "") {
 }
 
 async function refresh() {
+  refreshUsage();
   if (!token || request) return;
   const controller = new AbortController();
   request = controller;
@@ -646,6 +732,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 element("refresh").addEventListener("click", refresh);
+element("view-nodes").addEventListener("click", () => showUsageView(false));
+element("view-usage").addEventListener("click", () => showUsageView(true));
 element("sign-out").addEventListener("click", () => signOut());
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 setInterval(() => { if (!document.hidden) refresh(); }, pollMs);

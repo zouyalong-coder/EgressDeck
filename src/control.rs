@@ -1,8 +1,7 @@
-use crate::protocol::EXPOSURE_HEADER;
 use crate::protocol::{
-    ConnectionStats, EnrollRequest, EnrollResponse, HEARTBEAT_SECONDS, HeartbeatRequest,
-    INVITE_SECONDS, Node, OFFLINE_SECONDS, PROTOCOL, endpoint_host, issue_grant, now,
-    random_secret, secret_hash, valid_secret,
+    CLIENT_USAGE_HEADER, ConnectionStats, EXPOSURE_HEADER, EnrollRequest, EnrollResponse,
+    HEARTBEAT_SECONDS, HeartbeatRequest, INVITE_SECONDS, Node, OFFLINE_SECONDS, PROTOCOL,
+    endpoint_host, issue_attributed_grant, now, random_secret, secret_hash, valid_secret,
 };
 use crate::runtime::{create_db, open_db, private_ip};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -24,6 +23,8 @@ use std::{
     sync::Arc,
 };
 use tokio::task;
+
+mod client_usage;
 
 #[derive(Clone)]
 struct AppState {
@@ -84,7 +85,9 @@ fn initialize_db(path: &Path) -> Result<Connection> {
            private_endpoint TEXT,
            public_enabled INTEGER NOT NULL DEFAULT 1,
            public_active INTEGER,
-           private_ready INTEGER
+           private_ready INTEGER,
+           client_usage INTEGER NOT NULL DEFAULT 0,
+           client_usage_seen INTEGER
          );
          CREATE TABLE IF NOT EXISTS clients (
            token_hash TEXT PRIMARY KEY,
@@ -137,6 +140,14 @@ fn initialize_db(path: &Path) -> Result<Connection> {
             "private_ready",
             "ALTER TABLE nodes ADD COLUMN private_ready INTEGER",
         ),
+        (
+            "client_usage",
+            "ALTER TABLE nodes ADD COLUMN client_usage INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "client_usage_seen",
+            "ALTER TABLE nodes ADD COLUMN client_usage_seen INTEGER",
+        ),
     ] {
         if !columns.iter().any(|known| known == column) {
             tx.execute_batch(sql)?;
@@ -160,6 +171,7 @@ fn initialize_db(path: &Path) -> Result<Connection> {
         "CREATE UNIQUE INDEX IF NOT EXISTS clients_id ON clients(id);
          UPDATE clients SET id=lower(hex(randomblob(16))) WHERE scope='client' AND id IS NULL;",
     )?;
+    client_usage::initialize(&tx)?;
     tx.commit()?;
     Ok(conn)
 }
@@ -382,7 +394,7 @@ async fn enroll(
              public_enabled=CASE WHEN nodes.private_endpoint IS NOT NULL AND excluded.private_endpoint IS NOT NULL
                  THEN nodes.public_enabled ELSE 1 END,
              public_endpoint=excluded.public_endpoint, private_endpoint=excluded.private_endpoint,
-             public_active=NULL, private_ready=NULL
+             public_active=NULL, private_ready=NULL, client_usage=0, client_usage_seen=NULL
              WHERE nodes.revoked=1",
             params![node_id, node_token_hash, req.signing_key, req.address, req.certificate_pem, now(), req.private_address],
         )?;
@@ -505,9 +517,11 @@ async fn heartbeat(
                           WHEN private_endpoint IS NOT NULL AND ?2=0 THEN private_endpoint ELSE address END,
              ready=CASE WHEN private_endpoint IS NULL OR public_enabled=?2 THEN ?3 ELSE 0 END,
              public_active=CASE WHEN private_endpoint IS NOT NULL AND ?3 THEN ?2 ELSE NULL END,
-             private_ready=CASE WHEN private_endpoint IS NOT NULL AND ?3 THEN ?6 END
+             private_ready=CASE WHEN private_endpoint IS NOT NULL AND ?3 THEN ?6 END,
+             client_usage=?7,client_usage_seen=CASE WHEN ?7 THEN client_usage_seen END
              WHERE id=?5",
-            params![now(), body.public_active, body.ready, stats, node_id, body.private_ready],
+            params![now(), body.public_active, body.ready, stats, node_id, body.private_ready,
+                body.ready && body.client_usage],
         )?;
         tx.commit()?;
         Ok(Some(enabled))
@@ -515,10 +529,13 @@ async fn heartbeat(
     match result {
         Ok(Some(Some(enabled))) => (
             StatusCode::NO_CONTENT,
-            [(EXPOSURE_HEADER, if enabled { "1" } else { "0" })],
+            [
+                (EXPOSURE_HEADER, if enabled { "1" } else { "0" }),
+                (CLIENT_USAGE_HEADER, "1"),
+            ],
         )
             .into_response(),
-        Ok(Some(None)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Some(None)) => (StatusCode::NO_CONTENT, [(CLIENT_USAGE_HEADER, "1")]).into_response(),
         Ok(None) => response(StatusCode::FORBIDDEN, "invalid or revoked node credential"),
         Err(error) => database_error(error),
     }
@@ -746,7 +763,7 @@ fn invalid_token_name() -> Response<Body> {
     )
 }
 
-async fn manage_tokens(
+async fn manage_db(
     state: AppState,
     headers: HeaderMap,
     behavior: TransactionBehavior,
@@ -773,7 +790,7 @@ async fn list_dashboard_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response<Body> {
-    manage_tokens(state, headers, TransactionBehavior::Deferred, |conn| {
+    manage_db(state, headers, TransactionBehavior::Deferred, |conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT {TOKEN_FIELDS} FROM clients WHERE scope='client'
              ORDER BY revoked, created_at DESC, id"
@@ -791,7 +808,7 @@ async fn create_dashboard_token(
     headers: HeaderMap,
     Json(body): Json<TokenName>,
 ) -> Response<Body> {
-    manage_tokens(
+    manage_db(
         state,
         headers,
         TransactionBehavior::Immediate,
@@ -821,7 +838,7 @@ async fn update_dashboard_token(
     headers: HeaderMap,
     Json(body): Json<TokenUpdate>,
 ) -> Response<Body> {
-    manage_tokens(
+    manage_db(
         state,
         headers,
         TransactionBehavior::Immediate,
@@ -928,20 +945,32 @@ async fn grant(
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
-        if !authorize_client(&tx, &token, "client")? {
+        let client_id: Option<Option<String>> = tx
+            .query_row(
+                "SELECT id FROM clients WHERE token_hash=?1 AND scope='client' AND revoked=0",
+                [secret_hash(&token)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(client_id) = client_id else {
             return Ok(None);
-        }
-        let node: Option<String> = tx.query_row(
-            &format!("SELECT signing_key FROM nodes
+        };
+        let node: Option<(String, bool)> = tx.query_row(
+            &format!("SELECT signing_key,client_usage FROM nodes
                       WHERE id=:id AND revoked=0 AND ready=1 AND last_seen>=:min_seen
                         AND ({CLIENT_ADDRESS}) IS NOT NULL"),
             named_params! {":id": node_id, ":inside": inside, ":min_seen": now() - OFFLINE_SECONDS},
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        let Some(signing_key) = node else {
+        let Some((signing_key, client_usage)) = node else {
             return Ok(Some(None));
         };
-        let grant = issue_grant(&node_id, &signing_key, now())?;
+        let attribution = if client_usage {
+            client_id.as_deref()
+        } else {
+            None
+        };
+        let grant = issue_attributed_grant(&node_id, &signing_key, now(), attribution)?;
         tx.commit()?;
         Ok(Some(Some(grant)))
     })
@@ -984,12 +1013,14 @@ pub async fn serve(
             get(list_dashboard_tokens).post(create_dashboard_token),
         )
         .route("/v1/admin/tokens/{id}", patch(update_dashboard_token))
+        .route("/v1/admin/client-usage", get(client_usage::overview))
         .layer(axum::middleware::map_response(crate::dashboard::headers));
     let app = Router::new()
         .route("/v1/enroll", post(enroll))
         .route("/v1/nodes/{id}/heartbeat", post(heartbeat))
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/{id}/grants", post(grant))
+        .route("/v1/nodes/{id}/client-usage", post(client_usage::receive))
         .merge(dashboard)
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
         .with_state(state);
@@ -1197,6 +1228,7 @@ mod tests {
                     ready: true,
                     public_active: Some(public_active),
                     private_ready,
+                    client_usage: false,
                     connections: Some(ConnectionStats {
                         sampled_at: now(),
                         current: 0,

@@ -96,6 +96,11 @@ code { font: .95em var(--mono); overflow-wrap: anywhere; }
 .summary dd { color: var(--state, var(--ink)); }
 
 .table-panel { border: 1px solid var(--line); border-radius: .5rem; background: var(--white); }
+.stats-view { display: flex; gap: .25rem; width: fit-content; padding: .2rem; margin-bottom: .65rem; border: 1px solid var(--line); border-radius: .45rem; background: var(--white); }
+.stats-view button { min-height: 2rem; border-color: transparent; font-size: .85rem; }
+.stats-view button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+#usage-coverage { margin-top: 0; }
+#usage-error { margin: 0 .8rem .65rem; }
 .table-toolbar { padding: .85rem 1rem; flex-wrap: wrap; }
 .muted { color: var(--muted); font-weight: 400; font-size: .82rem; margin-left: .25rem; }
 .filters { display: flex; gap: .5rem; max-width: 100%; }

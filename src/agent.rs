@@ -26,8 +26,9 @@ use tokio::{
 
 use crate::backend::{Backend, NodeContext, launch_node};
 use crate::protocol::{
-    EXPOSURE_HEADER, EnrollRequest, EnrollResponse, HEARTBEAT_SECONDS, HeartbeatRequest,
-    endpoint_host, issue_grant, now, random_secret, valid_secret, verify_grant,
+    CLIENT_USAGE_BATCH, CLIENT_USAGE_HEADER, ClientUsageReport, EXPOSURE_HEADER, EnrollRequest,
+    EnrollResponse, HEARTBEAT_SECONDS, HeartbeatRequest, endpoint_host, grant_identity,
+    issue_grant, now, random_secret, valid_secret,
 };
 use crate::runtime::{
     Management, private_ip, private_temp_dir, public_ip, require_success, secure_dir, secure_write,
@@ -218,24 +219,27 @@ struct AuthRequest {
 struct AuthResponse {
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<&'static str>,
+    id: Option<String>,
 }
 
 async fn authenticate(
     State(state): State<AuthState>,
     Json(request): Json<AuthRequest>,
 ) -> Json<AuthResponse> {
-    let ok = !state.revoked.load(Ordering::Acquire)
-        && verify_grant(
+    let identity = if state.revoked.load(Ordering::Acquire) {
+        None
+    } else {
+        grant_identity(
             &state.node_id,
             &state.signing_key,
             &request.username,
             &request.password,
             now(),
-        );
+        )
+    };
     Json(AuthResponse {
-        ok,
-        id: ok.then_some("egressdeck"),
+        ok: identity.is_some(),
+        id: identity.map(|identity| identity.client_id.unwrap_or_else(|| "egressdeck".into())),
     })
 }
 
@@ -286,7 +290,10 @@ async fn resolve(Json(request): Json<ResolveRequest>) -> Json<ResolveResponse> {
 }
 
 enum Heartbeat {
-    Accepted(Option<bool>),
+    Accepted {
+        exposure: Option<bool>,
+        client_usage: bool,
+    },
     Revoked,
 }
 
@@ -312,16 +319,16 @@ async fn send_heartbeat(
         .send()
         .await?;
     match response.status() {
-        StatusCode::NO_CONTENT => Ok(Heartbeat::Accepted(
-            response
-                .headers()
-                .get(EXPOSURE_HEADER)
-                .and_then(|value| match value.as_bytes() {
+        StatusCode::NO_CONTENT => Ok(Heartbeat::Accepted {
+            exposure: response.headers().get(EXPOSURE_HEADER).and_then(|value| {
+                match value.as_bytes() {
                     b"1" => Some(true),
                     b"0" => Some(false),
                     _ => None,
-                }),
-        )),
+                }
+            }),
+            client_usage: response.headers().contains_key(CLIENT_USAGE_HEADER),
+        }),
         StatusCode::FORBIDDEN => Ok(Heartbeat::Revoked),
         other => bail!("heartbeat returned HTTP {other}"),
     }
@@ -341,6 +348,7 @@ async fn heartbeats(
     revoked_path: &Path,
     mut readiness: watch::Receiver<ProxyStatus>,
     exposure: watch::Sender<bool>,
+    usage_enabled: watch::Sender<bool>,
 ) {
     let node_id = &state.node_id;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECONDS));
@@ -378,6 +386,7 @@ async fn heartbeats(
         } else {
             None
         };
+        let supports_usage = connections.is_some();
         match send_heartbeat(
             management,
             node_id,
@@ -387,11 +396,16 @@ async fn heartbeats(
                 public_active: identity.private_listen.map(|_| public),
                 private_ready: identity.private_listen.map(|_| ready),
                 connections,
+                client_usage: supports_usage,
             },
         )
         .await
         {
-            Ok(Heartbeat::Accepted(enabled)) => {
+            Ok(Heartbeat::Accepted {
+                exposure: enabled,
+                client_usage,
+            }) => {
+                usage_enabled.send_replace(supports_usage && client_usage);
                 if identity.private_listen.is_some() {
                     exposure.send_if_modified(|old| {
                         let enabled = enabled.unwrap_or(false);
@@ -407,6 +421,60 @@ async fn heartbeats(
                 return;
             }
             Err(error) => tracing::warn!(%error, "heartbeat failed"),
+        }
+    }
+}
+
+async fn report_client_usage(
+    management: &Management,
+    identity: &Identity,
+    state: &AuthState,
+    readiness: watch::Receiver<ProxyStatus>,
+    enabled: watch::Receiver<bool>,
+) {
+    let mut timer = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECONDS));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let path = format!("/v1/nodes/{}/client-usage", state.node_id);
+    loop {
+        timer.tick().await;
+        if state.revoked.load(Ordering::Acquire) {
+            return;
+        }
+        if !*enabled.borrow() || !readiness.borrow().ready {
+            continue;
+        }
+        let result = async {
+            let observation = Arc::clone(&state.observation);
+            let (sampled_at, entries) = spawn_blocking(move || {
+                let observation = observation.lock().expect("observation lock poisoned");
+                let traffic = observation
+                    .traffic
+                    .as_ref()
+                    .context("missing client usage store")?;
+                Ok::<_, anyhow::Error>((now(), traffic.sample_clients()?))
+            })
+            .await??;
+            let count = entries.len().max(1).div_ceil(CLIENT_USAGE_BATCH);
+            for index in 0..count {
+                let start = index * CLIENT_USAGE_BATCH;
+                let end = (start + CLIENT_USAGE_BATCH).min(entries.len());
+                let report = ClientUsageReport {
+                    sampled_at,
+                    complete: index + 1 == count,
+                    entries: &entries[start..end],
+                };
+                let reply = management
+                    .request(Method::POST, &path, &identity.node_token)
+                    .json(&report)
+                    .send()
+                    .await?;
+                require_success(reply, "report client usage")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "client usage report failed");
         }
     }
 }
@@ -491,6 +559,7 @@ pub async fn run(options: Options) -> Result<()> {
         public_active: None,
         private_ready: None,
         connections: None,
+        client_usage: false,
     };
     let enabled =
         match send_heartbeat(&management, node_id, &identity.node_token, unavailable()).await {
@@ -498,7 +567,7 @@ pub async fn run(options: Options) -> Result<()> {
                 mark_revoked(&revoked, &revoked_path);
                 bail!("node is revoked; enroll its replacement using a fresh state directory");
             }
-            Ok(Heartbeat::Accepted(enabled)) => enabled,
+            Ok(Heartbeat::Accepted { exposure, .. }) => exposure,
             Err(error) => {
                 tracing::warn!(%error, "management server unavailable at startup");
                 None
@@ -543,19 +612,22 @@ pub async fn run(options: Options) -> Result<()> {
         ready: false,
         public,
     });
+    let (usage_tx, usage_enabled) = watch::channel(false);
     let heartbeat_task = heartbeats(
         &management,
         &identity,
         &auth_state,
         &revoked_path,
-        readiness,
+        readiness.clone(),
         exposure_tx,
+        usage_tx,
     );
     let result = tokio::select! {
         result = shutdown_signal() => result,
         result = async { axum::serve(auth_listener, app).await } => result.context("backend callback server stopped"),
         result = supervise(&options.backend, work.path(), context, &identity, &auth_state, status, exposure) => result,
         result = async { heartbeat_task.await; std::future::pending::<Result<()>>().await } => result,
+        result = async { report_client_usage(&management, &identity, &auth_state, readiness, usage_enabled).await; std::future::pending::<Result<()>>().await } => result,
     };
     let _ = timeout(
         Duration::from_secs(2),

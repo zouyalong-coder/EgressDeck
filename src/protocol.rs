@@ -15,6 +15,8 @@ pub const GRANT_SECONDS: i64 = 300;
 pub const INVITE_SECONDS: i64 = 600;
 pub const PROTOCOL: &str = "socks5+tls";
 pub const EXPOSURE_HEADER: &str = "x-egressdeck-public-enabled";
+pub const CLIENT_USAGE_HEADER: &str = "x-egressdeck-client-usage";
+pub const CLIENT_USAGE_BATCH: usize = 128;
 
 #[derive(Serialize, Deserialize)]
 pub struct EnrollRequest {
@@ -40,6 +42,24 @@ pub struct HeartbeatRequest {
     pub private_ready: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connections: Option<ConnectionStats>,
+    #[serde(default)]
+    pub client_usage: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClientUsage {
+    pub client_id: String,
+    pub current: u64,
+    pub total: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ClientUsageReport<T> {
+    pub sampled_at: i64,
+    pub complete: bool,
+    pub entries: T,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -101,6 +121,13 @@ pub fn valid_secret(secret: &str) -> bool {
             .is_ok_and(|bytes| bytes.len() == 32)
 }
 
+pub fn valid_client_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn endpoint_host(address: &str) -> Result<String> {
     let (host, port) = address.rsplit_once(':').context("expected host:port")?;
     ensure!(
@@ -139,7 +166,11 @@ fn grant_mac(node_id: &str, signing_key: &str, payload: &[u8]) -> Result<Hmac<Sh
         .context("invalid node signing key")?;
     ensure!(key.len() == 32, "invalid node signing key length");
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).context("invalid node signing key")?;
-    mac.update(b"egressdeck/socks5-grant/v1\0");
+    mac.update(if payload.len() == 24 {
+        b"egressdeck/socks5-grant/v1\0"
+    } else {
+        b"egressdeck/socks5-grant/v2\0"
+    });
     mac.update(node_id.as_bytes());
     mac.update(b"\0");
     mac.update(payload);
@@ -147,11 +178,31 @@ fn grant_mac(node_id: &str, signing_key: &str, payload: &[u8]) -> Result<Hmac<Sh
 }
 
 pub fn issue_grant(node_id: &str, signing_key: &str, now: i64) -> Result<Grant> {
+    issue_attributed_grant(node_id, signing_key, now, None)
+}
+
+pub fn issue_attributed_grant(
+    node_id: &str,
+    signing_key: &str,
+    now: i64,
+    client_id: Option<&str>,
+) -> Result<Grant> {
+    ensure!(
+        client_id.is_none_or(valid_client_id),
+        "invalid client token ID"
+    );
     let expires_at = now + GRANT_SECONDS;
-    let mut payload = [0; 24];
+    let mut payload = [0; 56];
     payload[..8].copy_from_slice(&expires_at.to_be_bytes());
-    OsRng.fill_bytes(&mut payload[8..]);
-    let mac = grant_mac(node_id, signing_key, &payload)?
+    OsRng.fill_bytes(&mut payload[8..24]);
+    let payload = match client_id {
+        Some(id) => {
+            payload[24..].copy_from_slice(id.as_bytes());
+            &payload[..]
+        }
+        None => &payload[..24],
+    };
+    let mac = grant_mac(node_id, signing_key, payload)?
         .finalize()
         .into_bytes();
     Ok(Grant {
@@ -161,34 +212,45 @@ pub fn issue_grant(node_id: &str, signing_key: &str, now: i64) -> Result<Grant> 
     })
 }
 
-pub fn verify_grant(
+pub struct GrantIdentity {
+    pub client_id: Option<String>,
+}
+
+pub fn grant_identity(
     node_id: &str,
     signing_key: &str,
     username: &str,
     password: &str,
     now: i64,
-) -> bool {
-    if username.len() != 32 || !valid_secret(password) {
-        return false;
+) -> Option<GrantIdentity> {
+    if !matches!(username.len(), 32 | 75) || !valid_secret(password) {
+        return None;
     }
-    let (Ok(payload), Ok(tag)) = (
-        URL_SAFE_NO_PAD.decode(username),
-        URL_SAFE_NO_PAD.decode(password),
-    ) else {
-        return false;
+    let payload = URL_SAFE_NO_PAD.decode(username).ok()?;
+    let tag = URL_SAFE_NO_PAD.decode(password).ok()?;
+    let client_id = match payload.len() {
+        24 => None,
+        56 => Some(std::str::from_utf8(&payload[24..]).ok()?.to_owned()),
+        _ => return None,
     };
-    let Ok(bytes) = <[u8; 24]>::try_from(payload.as_slice()) else {
-        return false;
-    };
-    let mut expiry = [0; 8];
-    expiry.copy_from_slice(&bytes[..8]);
-    i64::from_be_bytes(expiry) > now
-        && grant_mac(node_id, signing_key, &bytes).is_ok_and(|mac| mac.verify_slice(&tag).is_ok())
+    let expiry = i64::from_be_bytes(payload[..8].try_into().ok()?);
+    if expiry <= now || !client_id.as_deref().is_none_or(valid_client_id) {
+        return None;
+    }
+    grant_mac(node_id, signing_key, &payload)
+        .ok()?
+        .verify_slice(&tag)
+        .ok()?;
+    Some(GrantIdentity { client_id })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verify_grant(node: &str, key: &str, user: &str, password: &str, now: i64) -> bool {
+        grant_identity(node, key, user, password, now).is_some()
+    }
 
     #[test]
     fn grants_are_reusable_until_expiry_and_bound_to_node_and_key() {
@@ -229,5 +291,23 @@ mod tests {
             &grant.password,
             1300
         ));
+    }
+
+    #[test]
+    fn attributed_grants_bind_the_token_id_to_the_signature() {
+        let key = random_secret();
+        let id = "00112233445566778899aabbccddeeff";
+        let grant = issue_attributed_grant("a", &key, 1000, Some(id)).unwrap();
+        assert_eq!(
+            grant_identity("a", &key, &grant.username, &grant.password, 1001)
+                .unwrap()
+                .client_id
+                .as_deref(),
+            Some(id)
+        );
+        let mut payload = URL_SAFE_NO_PAD.decode(&grant.username).unwrap();
+        *payload.last_mut().unwrap() = b'0';
+        let forged = URL_SAFE_NO_PAD.encode(payload);
+        assert!(grant_identity("a", &key, &forged, &grant.password, 1001).is_none());
     }
 }

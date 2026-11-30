@@ -222,6 +222,8 @@ curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_CLIENT_TOKEN" \
 
 GOST 节点报告当前连接数、累计连接数、累计上传下载和最近 5 分钟上传下载。统计以成功建立的代理会话为准。节点将收到的会话统计写入状态目录的 `traffic.sqlite`，重启后继续计数。升级时先更新管理服务，旧版最后一次保存的累计值会接续到新统计。节点离线或撤销后，管理页可查看最后保存的累计值及采样时间。
 
+管理页切换到「按令牌」可跨节点查看每枚客户端令牌的当前连接、累计连接、累计上传和累计下载。统计按令牌记录编号累计，重命名或轮换后仍归入原记录。先升级管理服务，再升级使用 GOST v3.3.3 或更新版本的代理节点，并保留各自的状态目录。升级后新签发的短期代理凭证才会归因，历史节点用量无法回填。页面显示可用节点的上报覆盖范围。当前连接仅汇总近期上报的可用节点，累计值保留已收到的数据。
+
 管理页登录和 `GET /v1/admin/nodes` 均使用 `manage` 令牌。旧 `monitor` 令牌升级后会被拒绝。`server_time`、`last_seen_at` 和 `connections.sampled_at` 使用 Unix 秒。累计字节见 `connections.upload_bytes` 和 `connections.download_bytes`，最近 5 分钟字节见 `connections.recent_traffic`。
 
 ### 吊销、更换地址与备份

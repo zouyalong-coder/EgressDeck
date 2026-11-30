@@ -5,7 +5,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::backend::{NODE_SERVICE, PRIVATE_NODE_SERVICE};
-use crate::protocol::{ConnectionStats, RECENT_TRAFFIC_SECONDS, TrafficBytes};
+use crate::protocol::{
+    ClientUsage, ConnectionStats, RECENT_TRAFFIC_SECONDS, TrafficBytes, valid_client_id,
+};
 use crate::runtime::create_db;
 
 pub(crate) struct TrafficStore {
@@ -22,6 +24,8 @@ pub(crate) struct TrafficRecord {
     err: String,
     #[serde(rename = "sessionID")]
     session_id: String,
+    #[serde(rename = "clientID", default)]
+    client_id: Option<String>,
     phase: RecordPhase,
     input_bytes: u64,
     output_bytes: u64,
@@ -48,11 +52,15 @@ impl TrafficStore {
              CREATE TABLE IF NOT EXISTS traffic_buckets (
                 second INTEGER PRIMARY KEY, uploaded INTEGER NOT NULL, downloaded INTEGER NOT NULL
              ) STRICT;
+             CREATE TABLE IF NOT EXISTS client_traffic_totals (
+                client_id TEXT PRIMARY KEY, connections INTEGER NOT NULL,
+                uploaded INTEGER NOT NULL, downloaded INTEGER NOT NULL
+             ) STRICT;
              CREATE TEMP TABLE proxy_sessions (
                 id TEXT PRIMARY KEY, uploaded INTEGER NOT NULL, downloaded INTEGER NOT NULL,
-                finished INTEGER NOT NULL
+                finished INTEGER NOT NULL, client_id TEXT
              ) STRICT;
-             CREATE INDEX open_sessions ON proxy_sessions(finished) WHERE finished=0;",
+             CREATE INDEX open_sessions ON proxy_sessions(client_id) WHERE finished=0;",
         )?;
         Ok(Self { db })
     }
@@ -74,37 +82,53 @@ impl TrafficStore {
         }
 
         let tx = self.db.transaction()?;
-        let previous: Option<(u64, u64, bool)> = tx
+        let previous: Option<(u64, u64, bool, Option<String>)> = tx
             .query_row(
-                "SELECT uploaded,downloaded,finished FROM proxy_sessions WHERE id=?1",
+                "SELECT uploaded,downloaded,finished,client_id FROM proxy_sessions WHERE id=?1",
                 [&record.session_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let (previous_upload, previous_download, finished) = previous.unwrap_or_default();
+        let new_session = previous.is_none();
+        let (previous_upload, previous_download, finished, previous_client) =
+            previous.unwrap_or_default();
         if finished {
             return Ok(());
         }
+        let client_id = if new_session {
+            record.client_id.as_deref().filter(|id| valid_client_id(id))
+        } else {
+            previous_client.as_deref()
+        };
         let uploaded = record.input_bytes.max(previous_upload);
         let downloaded = record.output_bytes.max(previous_download);
         let upload_delta = uploaded - previous_upload;
         let download_delta = downloaded - previous_download;
         tx.execute(
-            "INSERT INTO proxy_sessions VALUES (?1,?2,?3,?4)
+            "INSERT INTO proxy_sessions VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(id) DO UPDATE SET uploaded=excluded.uploaded,
                  downloaded=excluded.downloaded,finished=excluded.finished",
             params![
                 record.session_id,
                 uploaded,
                 downloaded,
-                matches!(record.phase, RecordPhase::Final)
+                matches!(record.phase, RecordPhase::Final),
+                client_id
             ],
         )?;
         tx.execute(
             "UPDATE traffic_totals SET connections=connections+?1,uploaded=uploaded+?2,
                  downloaded=downloaded+?3 WHERE id=1",
-            params![previous.is_none(), upload_delta, download_delta],
+            params![new_session, upload_delta, download_delta],
         )?;
+        if let Some(client_id) = client_id {
+            tx.execute(
+                "INSERT INTO client_traffic_totals VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(client_id) DO UPDATE SET connections=connections+excluded.connections,
+                 uploaded=uploaded+excluded.uploaded,downloaded=downloaded+excluded.downloaded",
+                params![client_id, new_session, upload_delta, download_delta],
+            )?;
+        }
         if upload_delta != 0 || download_delta != 0 {
             tx.execute(
                 "INSERT INTO traffic_buckets VALUES (?1,?2,?3)
@@ -147,6 +171,24 @@ impl TrafficStore {
             },
         )?)
     }
+
+    pub(crate) fn sample_clients(&self) -> Result<Vec<ClientUsage>> {
+        let mut statement = self.db.prepare(
+            "SELECT c.client_id,c.connections,c.uploaded,c.downloaded,
+                    (SELECT COUNT(*) FROM proxy_sessions s WHERE s.client_id=c.client_id AND s.finished=0)
+             FROM client_traffic_totals c ORDER BY c.client_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(ClientUsage {
+                client_id: row.get(0)?,
+                total: row.get(1)?,
+                upload_bytes: row.get(2)?,
+                download_bytes: row.get(3)?,
+                current: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +227,52 @@ mod tests {
             recent.upload_bytes,
             recent.download_bytes,
         )
+    }
+
+    #[test]
+    fn client_usage_attributes_only_successful_sessions_and_persists_without_active_counts() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let mut store = TrafficStore::open(db.path()).unwrap();
+        let first = "00000000000000000000000000000001";
+        let second = "00000000000000000000000000000002";
+        let report = |session, phase, destination, id: Option<&str>, upload, download| {
+            let mut report = record(session, phase, destination, "", upload, download);
+            report.client_id = id.map(str::to_owned);
+            report
+        };
+        let dst = "1.1.1.1:443";
+        for entry in [
+            report("failed", "final", "", Some(first), 800, 700),
+            report("legacy", "final", dst, None, 400, 300),
+            report("one", "interim", dst, Some(first), 30, 40),
+            report("one", "final", dst, Some(first), 100, 200),
+            report("one", "final", dst, Some(first), 100, 200),
+            report("two", "interim", dst, Some(second), 50, 60),
+        ] {
+            store.record(entry, 100).unwrap();
+        }
+        let usage = store.sample_clients().unwrap();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].client_id, first);
+        assert_eq!(
+            (
+                usage[0].current,
+                usage[0].total,
+                usage[0].upload_bytes,
+                usage[0].download_bytes
+            ),
+            (0, 1, 100, 200)
+        );
+        assert_eq!(usage[1].client_id, second);
+        assert_eq!((usage[1].current, usage[1].total), (1, 1));
+        assert_eq!(stats(&store, 100).0, 1);
+        drop(store);
+        let store = TrafficStore::open(db.path()).unwrap();
+        let usage = store.sample_clients().unwrap();
+        assert_eq!(
+            (usage[1].current, usage[1].total, usage[1].download_bytes),
+            (0, 1, 60)
+        );
     }
 
     #[test]
