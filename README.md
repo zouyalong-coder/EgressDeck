@@ -138,19 +138,19 @@ WantedBy=multi-user.target
 
 ## 客户端接入
 
-部署方在管理服务器上使用同一个数据库，为调用方分别签发查询和签发令牌。每个调用方可使用独立的一对令牌，便于单独撤销。
+用 `manage` 令牌登录 `/admin`，打开「客户端接入」，生成并复制客户端令牌。令牌明文在当前窗口显示，关闭后即清除。同一枚 `client` 令牌可发现可用节点和申请短期代理凭证。升级后旧 `list` 和 `issue` 令牌失效，请重新签发并更新客户端配置。
+
+也可以在管理服务器上使用服务的同一个数据库签发令牌。
 
 ```sh
-egressdeck server token list
-egressdeck server token issue
+egressdeck server token client
 ```
 
-在调用方设置以下环境变量。管理页的「客户端接入」已填入当前部署地址，可以复制后将令牌占位符替换为部署方发放的值。实际令牌建议由脚本的密钥存储提供。
+在调用方设置以下环境变量。管理页的「客户端接入」已填入当前部署地址，可以复制后将令牌占位符替换为部署方发放的值。实际令牌建议由脚本的密钥存储提供。Rust CLI 也接受 `--client-token`。
 
 ```sh
 export EGRESSDECK_SERVER='https://pool.example.com:8443'
-export EGRESSDECK_LIST_TOKEN='替换为 list 令牌'
-export EGRESSDECK_ISSUE_TOKEN='替换为 issue 令牌'
+export EGRESSDECK_CLIENT_TOKEN='替换为客户端令牌'
 # 使用私有 CA 时，取消下一行注释并填写本机路径
 # export EGRESSDECK_CA='/path/to/ca.pem'
 ```
@@ -188,10 +188,10 @@ curl -fsS --proxy "$PROXY_URL" https://ifconfig.me/ip
 HTTP 请求使用 `Authorization: Bearer <token>`。所有返回时间使用 Unix 秒。下例沿用上方的环境变量。
 
 ```sh
-curl -fsS -H "Authorization: Bearer $EGRESSDECK_LIST_TOKEN" \
+curl -fsS -H "Authorization: Bearer $EGRESSDECK_CLIENT_TOKEN" \
   "$EGRESSDECK_SERVER/v1/nodes"
 
-curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_ISSUE_TOKEN" \
+curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_CLIENT_TOKEN" \
   "$EGRESSDECK_SERVER/v1/nodes/east/grants"
 ```
 
@@ -199,8 +199,8 @@ curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_ISSUE_TOKEN" \
 
 | 方法和路径 | 令牌权限 | 响应 |
 | --- | --- | --- |
-| `GET /v1/nodes` | `list` | 节点数组。每项包含 `id`、`address`、`protocol`、`certificate_pem`。 |
-| `POST /v1/nodes/{id}/grants` | `issue` | SOCKS5 的 `username`、`password` 和 `expires_at`。 |
+| `GET /v1/nodes` | `client` | 节点数组。每项包含 `id`、`address`、`protocol`、`certificate_pem`。 |
+| `POST /v1/nodes/{id}/grants` | `client` | SOCKS5 的 `username`、`password` 和 `expires_at`。 |
 
 配置网段内的调用方优先取得节点已就绪的内网入口，只有公网入口的节点仍返回公网地址。其他调用方只发现已启用公网且就绪的节点。凭证签发使用相同的可用范围。管理页的接入弹窗也按浏览器所在网络显示入口。
 
@@ -229,7 +229,7 @@ egressdeck server revoke-node --node east
 egressdeck server revoke-token
 ```
 
-执行 `revoke-token` 前通过 `EGRESSDECK_REVOKE_TOKEN` 提供将被撤销的令牌。吊销节点会停止发现和签发。节点收到后续心跳响应后拒绝新代理认证。吊销调用方令牌会禁止相应的后续查询或签发，已签出的代理凭证仍按各自的到期时间失效。
+执行 `revoke-token` 前通过 `EGRESSDECK_REVOKE_TOKEN` 提供将被撤销的令牌。吊销节点会停止发现和签发。节点收到后续心跳响应后拒绝新代理认证。吊销客户端令牌会禁止该令牌继续查询节点和申请凭证，已签出的代理凭证仍按各自的到期时间失效。
 
 节点证书有效期为一年。需要变更发布地址、替换身份或换证时，在管理服务器吊销旧节点，沿用节点 ID 生成新邀请，再使用新状态目录入池。更换身份相当于替换节点，累计统计从新身份开始。常规重启和升级继续使用原数据库和原状态目录。备份时保留管理数据库及各节点的整个状态目录，它们包含节点凭证、私钥和统计数据。
 

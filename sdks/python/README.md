@@ -12,7 +12,7 @@ python -m pip install ./sdks/python
 
 ## 使用
 
-从部署好的管理页打开「客户端接入」，复制包含实际管理地址的环境变量，填入部署方发放的 `list` 和 `issue` 令牌。管理服务使用私有 CA 时设置 `EGRESSDECK_CA`。令牌签发方式见 [客户端接入](../../README.md#客户端接入)。
+从部署好的管理页打开「客户端接入」，复制包含实际管理地址的环境变量，把部署方发放的客户端令牌填入 `EGRESSDECK_CLIENT_TOKEN`。直接构造 `Client(...)` 时可传入 `token=`。管理服务使用私有 CA 时设置 `EGRESSDECK_CA`。令牌签发方式见 [客户端接入](../../README.md#客户端接入)。
 
 省略节点时，`http_client()` 默认从当前可用节点中随机选择一个。请求成功后输出目标服务看到的公网出口 IP。
 

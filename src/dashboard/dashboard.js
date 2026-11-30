@@ -10,9 +10,11 @@ const number = new Intl.NumberFormat("zh-CN");
 const trafficNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const pollMs = 5000;
 const accessGuide = element("access-guide");
+const generateTokenButton = element("generate-client-token");
 let token = "";
 let snapshot = null;
 let request = null;
+let tokenRequest = null;
 const exposureChanges = new Set();
 
 function notice(id, text) {
@@ -181,8 +183,7 @@ const probeUrl = "https://ifconfig.me/ip";
 setGuideText("access-origin", accessOrigin);
 setGuideText("access-env", [
   "export EGRESSDECK_SERVER=" + shellQuote(accessOrigin),
-  "export EGRESSDECK_LIST_TOKEN='替换为 list 令牌'",
-  "export EGRESSDECK_ISSUE_TOKEN='替换为 issue 令牌'",
+  "export EGRESSDECK_CLIENT_TOKEN='替换为客户端令牌'",
   "# 管理服务使用私有 CA 时，取消下一行注释并填写本机路径",
   "# export EGRESSDECK_CA='/path/to/ca.pem'",
 ].join("\n"));
@@ -231,6 +232,8 @@ function renderPythonGuide() {
 }
 
 function renderAccessGuide() {
+  element("client-token-tools").hidden = !snapshot.can_manage;
+  element("access-token-hint").hidden = snapshot.can_manage;
   const selector = element("access-node");
   const pythonNode = element("access-python-node");
   const nodes = snapshot.nodes.filter((node) => node.client_address);
@@ -260,12 +263,60 @@ function renderAccessGuide() {
     "# egressdeck client proxy --node " + nodeId + " --listen 127.0.0.1:1080",
   ].join("\n"));
   setGuideText("access-api", [
-    'curl -fsS -H "Authorization: Bearer $EGRESSDECK_LIST_TOKEN" \\',
+    'curl -fsS -H "Authorization: Bearer $EGRESSDECK_CLIENT_TOKEN" \\',
     "  " + shellQuote(accessOrigin + "/v1/nodes"),
     "",
-    'curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_ISSUE_TOKEN" \\',
+    'curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_CLIENT_TOKEN" \\',
     "  " + shellQuote(accessOrigin + "/v1/nodes/" + encodeURIComponent(node.id) + "/grants"),
   ].join("\n"));
+}
+
+async function generateClientToken() {
+  if (!accessGuide.open || !snapshot?.can_manage || tokenRequest) return;
+  const controller = new AbortController();
+  tokenRequest = controller;
+  const timer = setTimeout(() => controller.abort(), 8000);
+  generateTokenButton.disabled = true;
+  notice("copy-status", "正在生成客户端令牌…");
+  try {
+    const response = await fetch("/v1/admin/tokens", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (tokenRequest !== controller || !accessGuide.open) return;
+    if (response.status === 401 || response.status === 403) {
+      signOut("管理令牌无效或已撤销，请重新登录。");
+      return;
+    }
+    if (!response.ok) throw new Error("Token creation failed");
+    const data = await response.json();
+    if (tokenRequest !== controller || !accessGuide.open) return;
+    setGuideText("client-token-value", data.token);
+    element("client-token-result").hidden = false;
+    notice("copy-status", "已生成客户端令牌。");
+  } catch {
+    if (tokenRequest === controller && accessGuide.open) {
+      notice("copy-status", "未能获取客户端令牌，请检查管理服务连接。");
+    }
+  } finally {
+    clearTimeout(timer);
+    if (tokenRequest === controller) {
+      tokenRequest = null;
+      generateTokenButton.disabled = false;
+    }
+  }
+}
+
+function clearClientToken() {
+  tokenRequest?.abort();
+  tokenRequest = null;
+  generateTokenButton.disabled = false;
+  element("client-token-result").hidden = true;
+  setGuideText("client-token-value", "");
 }
 
 function renderSnapshot() {
@@ -285,6 +336,7 @@ function signOut(message = "") {
   token = "";
   snapshot = null;
   accessGuide.close();
+  clearClientToken();
   request?.abort();
   request = null;
   element("node-rows").replaceChildren();
@@ -369,14 +421,18 @@ element("time-zone").textContent = timestamp.resolvedOptions().timeZone;
 element("search").addEventListener("input", renderRows);
 element("status-filter").addEventListener("change", renderRows);
 element("open-access-guide").addEventListener("click", () => {
+  clearClientToken();
   renderAccessGuide();
   accessGuide.showModal();
 });
 element("close-access-guide").addEventListener("click", () => accessGuide.close());
 accessGuide.addEventListener("close", () => {
+  if (accessGuide.open) return;
+  clearClientToken();
   notice("copy-status", "");
-  if (snapshot && !accessGuide.open) element("open-access-guide").focus();
+  if (snapshot) element("open-access-guide").focus();
 });
+generateTokenButton.addEventListener("click", generateClientToken);
 element("access-node").addEventListener("change", () => {
   notice("copy-status", "");
   renderAccessGuide();
@@ -390,12 +446,16 @@ for (const id of ["access-python-strategy", "access-python-node"]) {
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const code = element(button.dataset.copy);
+    const content = code.textContent;
     try {
-      await navigator.clipboard.writeText(code.textContent);
-      notice("copy-status", "已复制" + button.dataset.label + "。");
+      await navigator.clipboard.writeText(content);
+      if (accessGuide.open && code.textContent === content) {
+        notice("copy-status", "已复制" + button.dataset.label + "。");
+      }
     } catch {
+      if (!accessGuide.open || code.textContent !== content) return;
       window.getSelection()?.selectAllChildren(code);
-      notice("copy-status", "剪贴板不可用，已选中示例，可手动复制。");
+      notice("copy-status", "剪贴板不可用，已选中文字，可手动复制。");
     }
   });
 }

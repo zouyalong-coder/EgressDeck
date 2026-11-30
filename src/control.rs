@@ -182,13 +182,17 @@ pub fn invite(db: &Path, node_id: &str) -> Result<String> {
 }
 
 pub fn create_client_token(db: &Path, scope: &str) -> Result<String> {
-    if !matches!(scope, "list" | "issue" | "monitor" | "manage") {
+    if !matches!(scope, "client" | "monitor" | "manage") {
         return Err(anyhow!(
-            "client token scope must be 'list', 'issue', 'monitor', or 'manage'"
+            "token scope must be 'client', 'monitor', or 'manage'"
         ));
     }
+    insert_client_token(&initialize_db(db)?, scope)
+}
+
+fn insert_client_token(conn: &Connection, scope: &str) -> Result<String> {
     let token = random_secret();
-    initialize_db(db)?.execute(
+    conn.execute(
         "INSERT INTO clients(token_hash,scope,revoked) VALUES(?1,?2,0)",
         params![secret_hash(&token), scope],
     )?;
@@ -644,6 +648,36 @@ async fn set_exposure(
     }
 }
 
+#[derive(Serialize)]
+struct CreatedClientToken {
+    token: String,
+}
+
+async fn create_dashboard_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let Some(manager) = bearer(&headers).map(str::to_owned) else {
+        return response(StatusCode::UNAUTHORIZED, "missing manage credential");
+    };
+    let result = run_db(state.db, move |path| {
+        let mut conn = open_db(path)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !authorize_client(&tx, &manager, "manage")? {
+            return Ok(None);
+        }
+        let token = insert_client_token(&tx, "client")?;
+        tx.commit()?;
+        Ok(Some(CreatedClientToken { token }))
+    })
+    .await;
+    match result {
+        Ok(Some(token)) => (StatusCode::CREATED, Json(token)).into_response(),
+        Ok(None) => response(StatusCode::FORBIDDEN, "invalid manage credential"),
+        Err(error) => database_error(error),
+    }
+}
+
 async fn list_nodes(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -656,7 +690,7 @@ async fn list_nodes(
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
-        if !authorize_client(&tx, &token, "list")? {
+        if !authorize_client(&tx, &token, "client")? {
             return Ok(None);
         }
         let mut stmt = tx.prepare(&format!(
@@ -702,7 +736,7 @@ async fn grant(
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
-        if !authorize_client(&tx, &token, "issue")? {
+        if !authorize_client(&tx, &token, "client")? {
             return Ok(None);
         }
         let node: Option<String> = tx.query_row(
@@ -753,6 +787,7 @@ pub async fn serve(
         .route("/admin/dashboard.js", get(crate::dashboard::script))
         .route("/v1/admin/nodes", get(monitor_nodes))
         .route("/v1/admin/nodes/{id}/exposure", patch(set_exposure))
+        .route("/v1/admin/tokens", post(create_dashboard_token))
         .layer(axum::middleware::map_response(crate::dashboard::headers));
     let app = Router::new()
         .route("/v1/enroll", post(enroll))
@@ -782,13 +817,78 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn only_active_managers_can_create_client_tokens() {
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let manage = create_client_token(db.path(), "manage").unwrap();
+        let monitor = create_client_token(db.path(), "monitor").unwrap();
+        let state = AppState {
+            db: Arc::new(db.path().into()),
+            private_client_cidrs: Arc::from([]),
+        };
+        let create = |headers| create_dashboard_token(State(state.clone()), headers);
+        assert_eq!(
+            create(HeaderMap::new()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            create(credentials(&monitor)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let response = create(credentials(&manage)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let token = body["token"].as_str().unwrap();
+        assert!(valid_secret(token));
+        assert_eq!(
+            create(credentials(token)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let peer = ConnectInfo("198.51.100.15:40000".parse().unwrap());
+        let discover = |token: &str| list_nodes(State(state.clone()), peer, credentials(token));
+        let issue = |token: &str| {
+            grant(
+                State(state.clone()),
+                peer,
+                AxumPath("absent".into()),
+                credentials(token),
+            )
+        };
+        assert_eq!(discover(token).await.status(), StatusCode::OK);
+        assert_eq!(issue(token).await.status(), StatusCode::NOT_FOUND);
+        let conn = open_db(db.path()).unwrap();
+        for old_scope in ["list", "issue"] {
+            assert!(create_client_token(db.path(), old_scope).is_err());
+            let old_token = insert_client_token(&conn, old_scope).unwrap();
+            assert_eq!(discover(&old_token).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(issue(&old_token).await.status(), StatusCode::FORBIDDEN);
+        }
+        revoke_client_token(db.path(), token).unwrap();
+        assert_eq!(discover(token).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(issue(token).await.status(), StatusCode::FORBIDDEN);
+
+        revoke_client_token(db.path(), &manage).unwrap();
+        assert_eq!(
+            create(credentials(&manage)).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM clients", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 5);
+    }
+
+    #[tokio::test]
     async fn discovery_and_grants_follow_the_tcp_peer_and_active_listeners() {
         let db = tempfile::NamedTempFile::new().unwrap();
         let invitation = invite(db.path(), "edge").unwrap();
         let monitor = create_client_token(db.path(), "monitor").unwrap();
         let manage = create_client_token(db.path(), "manage").unwrap();
-        let list = create_client_token(db.path(), "list").unwrap();
-        let issue = create_client_token(db.path(), "issue").unwrap();
+        let client = create_client_token(db.path(), "client").unwrap();
         let node_token = random_secret();
         let signing_key = random_secret();
         let cert =
@@ -838,7 +938,7 @@ mod tests {
         let inside = ConnectInfo("[::ffff:172.22.164.14]:40000".parse().unwrap());
         let outside = ConnectInfo("198.51.100.15:40000".parse().unwrap());
         let untrusted_private = ConnectInfo("10.206.0.6:40000".parse().unwrap());
-        let mut forwarded = credentials(&list);
+        let mut forwarded = credentials(&client);
         forwarded.insert("x-forwarded-for", "172.22.164.14".parse().unwrap());
         let listed = |peer, headers| {
             let state = state.clone();
@@ -853,7 +953,7 @@ mod tests {
         };
         assert_eq!(report(true, None).await.headers()[EXPOSURE_HEADER], "1");
         assert_eq!(
-            listed(inside, credentials(&list)).await[0].address,
+            listed(inside, credentials(&client)).await[0].address,
             "edge.example:8444"
         );
         assert_eq!(
@@ -861,7 +961,7 @@ mod tests {
             "1"
         );
         assert_eq!(
-            listed(inside, credentials(&list)).await[0].address,
+            listed(inside, credentials(&client)).await[0].address,
             "172.22.164.13:1080"
         );
         assert_eq!(
@@ -869,7 +969,7 @@ mod tests {
             "edge.example:8444"
         );
         assert_eq!(
-            listed(untrusted_private, credentials(&list)).await[0].address,
+            listed(untrusted_private, credentials(&client)).await[0].address,
             "edge.example:8444"
         );
         let turn_off = |token: &str| {
@@ -893,7 +993,7 @@ mod tests {
         assert_eq!(report(false, None).await.headers()[EXPOSURE_HEADER], "0");
         assert!(listed(outside, forwarded).await.is_empty());
         assert_eq!(
-            listed(inside, credentials(&list)).await[0].address,
+            listed(inside, credentials(&client)).await[0].address,
             "172.22.164.13:1080"
         );
         let issue_for = |peer| {
@@ -901,7 +1001,7 @@ mod tests {
                 State(state.clone()),
                 peer,
                 AxumPath("edge".into()),
-                credentials(&issue),
+                credentials(&client),
             )
         };
         assert_eq!(issue_for(outside).await.status(), StatusCode::NOT_FOUND);
@@ -987,7 +1087,7 @@ mod tests {
         drop(conn);
 
         let monitor_token = create_client_token(db.path(), "monitor").unwrap();
-        let list_token = create_client_token(db.path(), "list").unwrap();
+        let client_token = create_client_token(db.path(), "client").unwrap();
         set_node_ips(
             db.path(),
             "old",
@@ -1007,7 +1107,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            monitor_nodes(State(state.clone()), peer, credentials(&list_token))
+            monitor_nodes(State(state.clone()), peer, credentials(&client_token))
                 .await
                 .status(),
             StatusCode::FORBIDDEN
@@ -1049,7 +1149,7 @@ mod tests {
         assert!(node.get("certificate_pem").is_none());
         assert!(node.get("signing_key").is_none());
 
-        let response = list_nodes(State(state.clone()), peer, credentials(&list_token)).await;
+        let response = list_nodes(State(state.clone()), peer, credentials(&client_token)).await;
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();

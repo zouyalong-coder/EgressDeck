@@ -75,7 +75,7 @@ enum ServerCommand {
         #[arg(long, value_name = "HOST:PORT")]
         advertise: String,
     },
-    /// Create a bearer token for listing nodes, issuing grants, or monitoring the pool.
+    /// Create a bearer token for client access, monitoring, or management.
     Token {
         #[arg(value_enum)]
         scope: Scope,
@@ -103,8 +103,7 @@ enum ServerCommand {
 
 #[derive(Clone, ValueEnum)]
 enum Scope {
-    List,
-    Issue,
+    Client,
     Monitor,
     Manage,
 }
@@ -169,7 +168,7 @@ enum ClientCommand {
     /// Print the current list of ready nodes as JSON.
     List {
         #[command(flatten)]
-        access: ListAccess,
+        access: ClientAccess,
     },
     /// Run a local authenticated SOCKS5 proxy and print its URL as JSON.
     Proxy {
@@ -188,21 +187,19 @@ enum ClientCommand {
 }
 
 #[derive(Args)]
-struct ListAccess {
+struct ClientAccess {
     #[arg(long, env = "EGRESSDECK_SERVER")]
     server: String,
     #[arg(long, env = "EGRESSDECK_CA")]
     ca: Option<PathBuf>,
-    #[arg(long, env = "EGRESSDECK_LIST_TOKEN", hide_env_values = true)]
-    list_token: String,
+    #[arg(long, env = "EGRESSDECK_CLIENT_TOKEN", hide_env_values = true)]
+    client_token: String,
 }
 
 #[derive(Args)]
 struct ProxyOptions {
     #[command(flatten)]
-    access: ListAccess,
-    #[arg(long, env = "EGRESSDECK_ISSUE_TOKEN", hide_env_values = true)]
-    issue_token: String,
+    access: ClientAccess,
     #[arg(long)]
     node: String,
     #[arg(long, default_value = "127.0.0.1:1080")]
@@ -244,8 +241,7 @@ async fn main() -> Result<()> {
             }
             ServerCommand::Token { scope } => {
                 let scope = match scope {
-                    Scope::List => "list",
-                    Scope::Issue => "issue",
+                    Scope::Client => "client",
                     Scope::Monitor => "monitor",
                     Scope::Manage => "manage",
                 };
@@ -286,7 +282,7 @@ async fn main() -> Result<()> {
         Role::Client { command } => match command {
             ClientCommand::List { access } => {
                 let management = Management::new(&access.server, access.ca.as_deref())?;
-                let nodes = client::list(&management, &access.list_token).await?;
+                let nodes = client::list(&management, &access.client_token).await?;
                 println!("{}", serde_json::to_string(&nodes)?);
             }
             ClientCommand::Proxy { connection } => run_proxy(connection, None).await?,
@@ -306,8 +302,7 @@ async fn run_proxy(options: ProxyOptions, probe: Option<(String, Option<PathBuf>
     let connection = client::ConnectionOptions {
         management: &management,
         node_id: &options.node,
-        list_token: &options.access.list_token,
-        issue_token: &options.issue_token,
+        token: &options.access.client_token,
         listen: options.listen,
         backend: &backend,
     };

@@ -4,6 +4,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from egressdeck import Client, Grant, Node
 
 
@@ -45,6 +47,36 @@ class NodeSelectionTests(unittest.TestCase):
         with patch.object(self.pool, "list_nodes", return_value=[]):
             with self.assertRaisesRegex(RuntimeError, "no ready nodes"):
                 self.pool.select_node()
+
+    def test_one_env_token_authenticates_discovery_and_grants(self):
+        requests = []
+
+        def respond(request):
+            requests.append((request.method, request.url.path))
+            self.assertEqual(request.headers["Authorization"], "Bearer test-client-token")
+            if request.url.path == "/v1/nodes":
+                return httpx.Response(200, json=[vars(self.east)])
+            return httpx.Response(
+                200, json={"username": "user", "password": "pass", "expires_at": 123}
+            )
+
+        env = {
+            "EGRESSDECK_SERVER": "https://pool.example.com",
+            "EGRESSDECK_CLIENT_TOKEN": "test-client-token",
+        }
+        with (
+            httpx.Client(
+                base_url=env["EGRESSDECK_SERVER"], transport=httpx.MockTransport(respond)
+            ) as management,
+            patch.dict(os.environ, env, clear=True),
+            patch("egressdeck.httpx.Client", return_value=management),
+            Client.from_env() as pool,
+        ):
+            self.assertEqual(pool.list_nodes(), [self.east])
+            self.assertEqual(pool.issue_grant("east"), Grant("user", "pass", 123))
+        self.assertEqual(
+            requests, [("GET", "/v1/nodes"), ("POST", "/v1/nodes/east/grants")]
+        )
 
     def test_unknown_strategy_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "unknown selection strategy"):

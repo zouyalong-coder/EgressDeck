@@ -40,8 +40,7 @@ async fn grant(management: &Management, node_id: &str, token: &str) -> Result<Gr
 pub struct ConnectionOptions<'a> {
     pub management: &'a Management,
     pub node_id: &'a str,
-    pub list_token: &'a str,
-    pub issue_token: &'a str,
+    pub token: &'a str,
     pub listen: SocketAddr,
     pub backend: &'a Backend,
 }
@@ -63,7 +62,7 @@ impl Connection {
             listen.ip().is_loopback() && listen.port() != 0,
             "set a fixed loopback listen address"
         );
-        let node = list(options.management, options.list_token)
+        let node = list(options.management, options.token)
             .await?
             .into_iter()
             .find(|node| node.id == options.node_id)
@@ -71,7 +70,7 @@ impl Connection {
         ensure!(node.protocol == PROTOCOL, "unsupported node protocol");
         let host = endpoint_host(&node.address)?;
         tls_target(&node.certificate_pem, &host).context("invalid node certificate or identity")?;
-        let grant = grant(options.management, options.node_id, options.issue_token).await?;
+        let grant = grant(options.management, options.node_id, options.token).await?;
         ensure!(
             grant.expires_at > now(),
             "proxy credentials have already expired"

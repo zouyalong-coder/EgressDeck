@@ -94,7 +94,20 @@
         </header>
         <div class="access-content">
           <p class="guide-help">管理服务 <code id="access-origin"></code>。调用方需能访问管理服务和所选节点的代理入口。</p>
-          <p class="guide-help">请向部署方领取 <code>list</code> 和 <code>issue</code> 令牌。部署方在管理服务器使用服务的同一个数据库，分别运行 <code>egressdeck server token list</code> 和 <code>egressdeck server token issue</code>。</p>
+          <p class="guide-help">同一枚客户端令牌可用于查询可用节点和申请短期代理凭证。</p>
+          <p id="access-token-hint" class="guide-help">请向部署方领取客户端令牌。</p>
+          <section id="client-token-tools" aria-labelledby="client-token-title" hidden>
+            <h3 id="client-token-title">生成客户端令牌</h3>
+            <p class="guide-help">每次生成都会新增一枚令牌。请在关闭窗口前复制。</p>
+            <button id="generate-client-token" type="button">生成令牌</button>
+            <div id="client-token-result" class="snippet" hidden>
+              <div class="snippet-toolbar">
+                <h4>客户端令牌</h4>
+                <button type="button" data-copy="client-token-value" data-label="客户端令牌" aria-label="复制客户端令牌">复制</button>
+              </div>
+              <pre tabindex="0" aria-label="客户端令牌"><code id="client-token-value"></code></pre>
+            </div>
+          </section>
 
           <div class="snippet">
             <div class="snippet-toolbar">

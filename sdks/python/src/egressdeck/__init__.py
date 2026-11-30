@@ -56,8 +56,7 @@ class Client:
         self,
         server: str,
         *,
-        list_token: str | None = None,
-        issue_token: str | None = None,
+        token: str | None = None,
         ca: str | os.PathLike[str] | None = None,
         timeout: float = 8.0,
         strategy: SelectionStrategy = "random",
@@ -73,8 +72,7 @@ class Client:
             or origin.fragment
         ):
             raise ValueError("server must be an HTTPS origin")
-        self._list_token = list_token
-        self._issue_token = issue_token
+        self._token = token
         self._timeout = timeout
         self._strategy = strategy
         self._last_node_id = ""
@@ -94,8 +92,7 @@ class Client:
         """Use the same EGRESSDECK_* settings as the Rust CLI."""
         return cls(
             os.environ["EGRESSDECK_SERVER"],
-            list_token=os.environ.get("EGRESSDECK_LIST_TOKEN"),
-            issue_token=os.environ.get("EGRESSDECK_ISSUE_TOKEN"),
+            token=os.environ.get("EGRESSDECK_CLIENT_TOKEN"),
             ca=os.environ.get("EGRESSDECK_CA"),
             timeout=timeout,
             strategy=strategy,
@@ -103,11 +100,7 @@ class Client:
 
     def list_nodes(self) -> list[Node]:
         """Return ready nodes in the order provided by the management server."""
-        if not self._list_token:
-            raise ValueError("list_nodes requires a list token")
-        response = self._management.get(
-            "/v1/nodes", headers={"Authorization": f"Bearer {self._list_token}"}
-        )
+        response = self._management.get("/v1/nodes", headers=self._management_headers())
         return [
             Node(node["id"], node["address"], node["protocol"], node["certificate_pem"])
             for node in response.raise_for_status().json()
@@ -133,14 +126,17 @@ class Client:
         """Request a short-lived grant for the specified node."""
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", node_id):
             raise ValueError("invalid node ID")
-        if not self._issue_token:
-            raise ValueError("issue_grant requires an issue token")
         response = self._management.post(
             f"/v1/nodes/{node_id}/grants",
-            headers={"Authorization": f"Bearer {self._issue_token}"},
+            headers=self._management_headers(),
         )
         grant = response.raise_for_status().json()
         return Grant(grant["username"], grant["password"], grant["expires_at"])
+
+    def _management_headers(self) -> dict[str, str]:
+        if not self._token:
+            raise ValueError("a client token is required to call the management API")
+        return {"Authorization": f"Bearer {self._token}"}
 
     def http_client(
         self,
