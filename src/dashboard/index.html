@@ -85,29 +85,71 @@
       <p id="metric-note" class="footnote">连接和流量仅统计成功建立的代理会话。累计值在重启后继续计数。</p>
       <p id="schedule" class="footnote"></p>
 
-      <dialog id="client-tokens" class="access-guide" aria-labelledby="client-tokens-title">
-        <header class="access-header">
-          <h2 id="client-tokens-title">客户端令牌</h2>
-          <button id="close-client-tokens" type="button" autofocus>关闭</button>
+      <dialog id="client-tokens" class="access-guide token-dialog" aria-labelledby="client-tokens-title">
+        <header class="access-header token-dialog-header">
+          <div>
+            <h2 id="client-tokens-title">客户端令牌</h2>
+            <p>为调用方签发和管理可复用的令牌。</p>
+          </div>
+          <button id="close-client-tokens" class="token-close" type="button" aria-label="关闭客户端令牌" autofocus>×</button>
         </header>
-        <div class="access-content">
-          <p class="guide-help">每个调用方可复用自己的令牌。新令牌仅在签发或轮换时显示，请及时复制。</p>
-          <p id="client-token-status" class="guide-help" role="status"></p>
-          <div id="client-token-result" class="snippet" hidden>
-            <div class="snippet-toolbar">
-              <h3 id="client-token-result-title">新令牌</h3>
-              <button type="button" data-copy="client-token-value" data-label="客户端令牌" aria-label="复制客户端令牌">复制</button>
+        <div class="token-panel">
+          <div class="token-toolbar">
+            <h3 id="active-tokens-title">有效令牌 <span id="active-token-count" hidden></span></h3>
+            <div class="token-actions">
+              <button id="reload-client-tokens" class="token-link" type="button">刷新</button>
+              <button id="open-token-form" class="token-primary" type="button" aria-controls="create-client-token" aria-expanded="false" disabled>签发令牌</button>
+            </div>
+          </div>
+          <p id="client-token-status" class="token-status" role="status"></p>
+          <section id="client-token-result" class="token-result" aria-labelledby="client-token-result-title" hidden>
+            <div class="token-result-head">
+              <div>
+                <h3 id="client-token-result-title">新令牌</h3>
+                <p>明文仅在此处显示，请复制并妥善保存。</p>
+              </div>
+              <button class="token-primary" type="button" data-copy="client-token-value" data-label="客户端令牌">复制令牌</button>
             </div>
             <pre tabindex="0" aria-label="客户端令牌"><code id="client-token-value"></code></pre>
-          </div>
-          <button id="reload-client-tokens" type="button">刷新列表</button>
+          </section>
           <fieldset id="client-token-controls" disabled>
-            <ul id="client-token-list" aria-label="已签发令牌"></ul>
-            <form id="create-client-token" class="token-form" autocomplete="off">
+            <form id="create-client-token" class="token-editor" autocomplete="off" hidden>
               <label for="new-token-name">新令牌名称</label>
-              <input id="new-token-name" required maxlength="80" placeholder="例如 订单服务">
-              <button type="submit">签发令牌</button>
+              <div class="token-editor-controls">
+                <input id="new-token-name" required maxlength="80" placeholder="例如 订单服务">
+                <button class="token-link" id="cancel-token-form" type="button">取消</button>
+                <button class="token-primary" type="submit">签发</button>
+              </div>
             </form>
+            <ul id="client-token-list" class="token-list" role="list" aria-labelledby="active-tokens-title" hidden></ul>
+            <p id="client-token-empty" class="token-empty" hidden>暂无有效令牌。</p>
+            <details id="revoked-tokens" class="token-history" hidden>
+              <summary>已吊销令牌 <span id="revoked-token-count"></span></summary>
+              <ul id="revoked-token-list" class="token-list" role="list" aria-label="已吊销令牌"></ul>
+            </details>
+            <template id="client-token-row">
+              <li>
+                <div class="token-entry">
+                  <div class="token-identity">
+                    <strong></strong>
+                    <p class="token-meta"><code></code></p>
+                  </div>
+                  <div class="token-actions">
+                    <button class="token-link" data-token-action="rename" aria-expanded="false" type="button">重命名</button>
+                    <button class="token-link" data-token-action="rotate" type="button">轮换</button>
+                    <button class="token-link token-danger" data-token-action="revoke" type="button">吊销</button>
+                  </div>
+                </div>
+                <form class="token-editor" autocomplete="off" hidden>
+                  <label>令牌名称</label>
+                  <div class="token-editor-controls">
+                    <input required maxlength="80">
+                    <button class="token-link" type="button">取消</button>
+                    <button class="token-primary" type="submit">保存</button>
+                  </div>
+                </form>
+              </li>
+            </template>
           </fieldset>
         </div>
       </dialog>

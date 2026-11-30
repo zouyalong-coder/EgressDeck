@@ -7,6 +7,7 @@ const timestamp = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
 const number = new Intl.NumberFormat("zh-CN");
+const tokenDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium" });
 const trafficNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const pollMs = 5000;
 const accessGuide = element("access-guide");
@@ -270,65 +271,103 @@ function renderAccessGuide() {
 }
 
 function tokenRow(client) {
-  const row = document.createElement("li");
+  const row = element("client-token-row").content.firstElementChild.cloneNode(true);
   row.dataset.clientId = client.id;
   const label = client.name ?? "未命名令牌";
-  const form = document.createElement("form");
-  form.className = "token-form";
-  form.autocomplete = "off";
+  row.querySelector("strong").textContent = label;
+  row.querySelector("code").textContent = client.id.slice(0, 8);
+  const meta = row.querySelector(".token-meta");
+  for (const [caption, seconds] of [["签发", client.created_at], ["轮换", client.rotated_at]]) {
+    if (seconds == null) continue;
+    const time = document.createElement("time");
+    setTime(time, seconds);
+    time.title = time.textContent;
+    time.textContent = `${caption} ${tokenDate.format(seconds * 1000)}`;
+    meta.append(time);
+  }
 
-  const name = document.createElement("input");
-  name.required = true;
-  name.maxLength = 80;
-  name.value = client.name ?? "";
-  name.placeholder = "未命名令牌";
-  name.setAttribute("aria-label", `${label}的名称`);
-  const save = document.createElement("button");
-  save.type = "submit";
-  save.textContent = "保存名称";
-  form.append(name, save);
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const value = name.value.trim();
-    if (!value || value === client.name) return;
-    updateClientToken(client, { action: "rename", name: value }, "已保存名称。");
-  });
+  const rename = row.querySelector('[data-token-action="rename"]');
+  const form = row.querySelector("form");
+  const name = form.querySelector("input");
+  name.id = `token-name-${client.id}`;
+  form.id = `rename-token-${client.id}`;
+  form.querySelector("label").htmlFor = name.id;
+  rename.setAttribute("aria-label", `重命名${label}`);
+  rename.setAttribute("aria-controls", form.id);
 
-  if (!client.revoked) {
-    const actions = [
-      ["rotate", "轮换", "轮换后旧令牌立即失效。请把新令牌更新到调用方。", "已轮换令牌，请复制新令牌。"],
-      ["revoke", "吊销", "吊销后该令牌立即失效。", "已吊销令牌。"],
-    ];
-    for (const [action, title, confirmation, success] of actions) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = title;
-      button.setAttribute("aria-label", `${title}${label}`);
-      button.addEventListener("click", () => {
-        if (window.confirm(`${title}「${label}」？${confirmation}`)) {
-          updateClientToken(client, { action }, success);
-        }
-      });
-      form.append(button);
+  function setEditing(editing) {
+    form.hidden = !editing;
+    rename.setAttribute("aria-expanded", String(editing));
+    if (editing) {
+      name.value = client.name ?? "";
+      name.focus();
+    } else {
+      rename.focus();
     }
   }
 
-  const details = document.createElement("p");
-  details.className = "guide-help";
-  const parts = [client.revoked ? "已吊销" : "有效", `编号 ${client.id.slice(0, 8)}`];
-  if (client.created_at != null) parts.push(`签发于 ${timestamp.format(client.created_at * 1000)}`);
-  if (client.rotated_at != null) parts.push(`轮换于 ${timestamp.format(client.rotated_at * 1000)}`);
-  details.textContent = parts.join(" · ");
-  row.append(form, details);
+  rename.addEventListener("click", () => setEditing(form.hidden));
+  form.querySelector('[type="button"]').addEventListener("click", () => setEditing(false));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = name.value.trim();
+    if (!value) {
+      notice("client-token-status", "请输入令牌名称。");
+      return;
+    }
+    if (value === client.name) {
+      setEditing(false);
+      return;
+    }
+    updateClientToken(client, { action: "rename", name: value }, "已保存名称。");
+  });
+
+  const actions = [
+    ["rotate", "轮换后旧令牌立即失效。请把新令牌更新到调用方。", "已轮换令牌，请复制新令牌。"],
+    ["revoke", "吊销后该令牌立即失效。", "已吊销令牌。"],
+  ];
+  for (const [action, confirmation, success] of actions) {
+    const button = row.querySelector(`[data-token-action="${action}"]`);
+    if (client.revoked) {
+      button.remove();
+      continue;
+    }
+    const title = button.textContent;
+    button.setAttribute("aria-label", `${title}${label}`);
+    button.addEventListener("click", () => {
+      if (window.confirm(`${title}「${label}」？${confirmation}`)) {
+        updateClientToken(client, { action }, success);
+      }
+    });
+  }
   return row;
 }
 
 function renderClientTokens() {
   const ordered = [...clientTokens].sort((a, b) =>
-    Number(a.revoked) - Number(b.revoked) ||
-    (b.created_at ?? 0) - (a.created_at ?? 0) ||
-    a.id.localeCompare(b.id));
-  element("client-token-list").replaceChildren(...ordered.map(tokenRow));
+    (b.created_at ?? 0) - (a.created_at ?? 0) || a.id.localeCompare(b.id));
+  const active = ordered.filter((client) => !client.revoked);
+  const revoked = ordered.filter((client) => client.revoked);
+  const list = element("client-token-list");
+  list.replaceChildren(...active.map(tokenRow));
+  list.hidden = !active.length;
+  element("client-token-empty").hidden = Boolean(active.length);
+  element("active-token-count").hidden = false;
+  element("active-token-count").textContent = number.format(active.length);
+  element("revoked-tokens").hidden = !revoked.length;
+  element("revoked-token-count").textContent = number.format(revoked.length);
+  element("revoked-token-list").replaceChildren(...revoked.map(tokenRow));
+}
+
+function showTokenForm(open) {
+  const form = element("create-client-token");
+  form.hidden = !open;
+  element("open-token-form").setAttribute("aria-expanded", String(open));
+  if (open) {
+    element("new-token-name").focus();
+  } else {
+    form.reset();
+  }
 }
 
 function showClientSecret(client = null, secret = "") {
@@ -341,6 +380,7 @@ function showClientSecret(client = null, secret = "") {
 function setTokenControls() {
   element("client-token-controls").disabled = Boolean(tokenRequest) || clientTokens === null;
   element("reload-client-tokens").disabled = Boolean(tokenRequest);
+  element("open-token-form").disabled = element("client-token-controls").disabled;
 }
 
 async function clientTokenApi(path, method, body, success) {
@@ -382,11 +422,11 @@ async function clientTokenApi(path, method, body, success) {
       clientTokens = data;
       if (shownClient && !data.some((client) =>
         client.id === shownClient.id && client.revision === shownClient.revision)) showClientSecret();
-      notice("client-token-status", data.length ? "" : "暂无客户端令牌。");
+      notice("client-token-status", "");
     } else {
       const client = data.client;
       clientTokens = [...clientTokens.filter(({ id }) => id !== client.id), client];
-      if (method === "POST") element("create-client-token").reset();
+      if (method === "POST") showTokenForm(false);
       if (data.token) {
         showClientSecret(client, data.token);
         focusTarget = element("client-token-value").parentElement;
@@ -398,7 +438,8 @@ async function clientTokenApi(path, method, body, success) {
     }
     renderClientTokens();
     if (method === "PATCH" && !data.token) {
-      focusTarget = element("client-token-list").querySelector(`[data-client-id="${CSS.escape(data.client.id)}"] input`);
+      focusTarget = body.action === "revoke" ? element("open-token-form") :
+        clientTokensDialog.querySelector(`[data-client-id="${CSS.escape(data.client.id)}"] [data-token-action="rename"]`);
     }
   } catch {
     if (tokenRequest === controller && clientTokensDialog.open) {
@@ -429,8 +470,12 @@ function clearClientTokens() {
   clientTokens = null;
   showClientSecret();
   setTokenControls();
-  element("client-token-list").replaceChildren();
-  element("create-client-token").reset();
+  for (const id of ["client-token-list", "revoked-token-list"]) element(id).replaceChildren();
+  for (const id of ["client-token-list", "client-token-empty", "active-token-count", "revoked-tokens"]) {
+    element(id).hidden = true;
+  }
+  element("revoked-tokens").open = false;
+  showTokenForm(false);
   notice("client-token-status", "");
 }
 
@@ -558,6 +603,11 @@ clientTokensDialog.addEventListener("close", () => {
   if (snapshot) element("open-client-tokens").focus();
 });
 element("reload-client-tokens").addEventListener("click", loadClientTokens);
+element("open-token-form").addEventListener("click", () => showTokenForm(element("create-client-token").hidden));
+element("cancel-token-form").addEventListener("click", () => {
+  showTokenForm(false);
+  element("open-token-form").focus();
+});
 element("create-client-token").addEventListener("submit", (event) => {
   event.preventDefault();
   const name = element("new-token-name").value.trim();
