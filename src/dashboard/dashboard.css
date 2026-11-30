@@ -145,9 +145,16 @@ html:has(.access-guide[open]) { overflow: hidden; }
 .access-header h2 { font-size: 1.14rem; }
 .access-content { padding: .55rem clamp(.85rem, 3vw, 1.35rem) .95rem; }
 .guide-help { margin-top: .45rem; color: var(--muted); font-size: .89rem; overflow-wrap: anywhere; }
-#client-token-tools { margin-block: .9rem; }
-#client-token-title { margin: 0; font-size: .95rem; }
-#generate-client-token { margin-top: .6rem; }
+#client-token-status:empty { margin: 0; }
+#reload-client-tokens { margin-block: .7rem .2rem; }
+#client-token-controls { border: 0; padding: 0; margin: 0; min-width: 0; }
+#client-token-list { list-style: none; margin: 0; padding: 0; }
+#client-token-list li { padding-block: .65rem; border-bottom: 1px solid var(--line); }
+.token-form { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.token-form label { font-size: .89rem; font-weight: 650; }
+.token-form input { flex: 1 1 13rem; }
+.token-form button { padding-inline: .65rem; }
+#create-client-token { margin-top: .85rem; }
 .guide-node { margin-block: 1.1rem; }
 .guide-node label { display: block; margin-bottom: .3rem; font-weight: 650; font-size: .89rem; }
 .guide-node select { width: min(100%, 12rem); }
@@ -155,7 +162,7 @@ html:has(.access-guide[open]) { overflow: hidden; }
 .access-guide summary { cursor: pointer; font-weight: 650; }
 .snippet { margin-top: .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--paper); }
 .snippet-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .5rem; padding: .5rem .75rem; border-bottom: 1px solid var(--line); }
-.snippet-toolbar h3, .snippet-toolbar h4 { margin: 0; font-size: .86rem; font-weight: 650; }
+.snippet-toolbar h3 { margin: 0; font-size: .86rem; font-weight: 650; }
 .snippet-toolbar button { min-height: 2rem; padding-inline: .65rem; font-size: .8rem; }
 .snippet pre { margin: 0; overflow-x: auto; padding: .75rem; font: .85rem/1.55 var(--mono); }
 .snippet code { font: inherit; }

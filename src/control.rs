@@ -15,7 +15,7 @@ use axum::{
     routing::{get, patch, post},
 };
 use ipnet::IpNet;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, named_params, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, named_params, params};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -89,7 +89,12 @@ fn initialize_db(path: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS clients (
            token_hash TEXT PRIMARY KEY,
            scope TEXT NOT NULL,
-           revoked INTEGER NOT NULL DEFAULT 0
+           revoked INTEGER NOT NULL DEFAULT 0,
+           id TEXT,
+           name TEXT,
+           created_at INTEGER,
+           rotated_at INTEGER,
+           revision INTEGER NOT NULL DEFAULT 0
          );",
     )?;
     let columns = {
@@ -137,6 +142,24 @@ fn initialize_db(path: &Path) -> Result<Connection> {
             tx.execute_batch(sql)?;
         }
     }
+    let has_token_metadata: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clients') WHERE name='id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_token_metadata {
+        tx.execute_batch(
+            "ALTER TABLE clients ADD COLUMN id TEXT;
+             ALTER TABLE clients ADD COLUMN name TEXT;
+             ALTER TABLE clients ADD COLUMN created_at INTEGER;
+             ALTER TABLE clients ADD COLUMN rotated_at INTEGER;
+             ALTER TABLE clients ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS clients_id ON clients(id);
+         UPDATE clients SET id=lower(hex(randomblob(16))) WHERE scope='client' AND id IS NULL;",
+    )?;
     tx.commit()?;
     Ok(conn)
 }
@@ -182,26 +205,31 @@ pub fn invite(db: &Path, node_id: &str) -> Result<String> {
 }
 
 pub fn create_client_token(db: &Path, scope: &str) -> Result<String> {
-    if !matches!(scope, "client" | "monitor" | "manage") {
-        return Err(anyhow!(
-            "token scope must be 'client', 'monitor', or 'manage'"
-        ));
+    if !matches!(scope, "client" | "manage") {
+        return Err(anyhow!("token scope must be 'client' or 'manage'"));
     }
-    insert_client_token(&initialize_db(db)?, scope)
+    insert_client_token(&initialize_db(db)?, scope, None).map(|(token, _)| token)
 }
 
-fn insert_client_token(conn: &Connection, scope: &str) -> Result<String> {
+fn insert_client_token(
+    conn: &Connection,
+    scope: &str,
+    name: Option<&str>,
+) -> Result<(String, Option<String>)> {
     let token = random_secret();
-    conn.execute(
-        "INSERT INTO clients(token_hash,scope,revoked) VALUES(?1,?2,0)",
-        params![secret_hash(&token), scope],
+    let id = conn.query_row(
+        "INSERT INTO clients(token_hash,scope,id,name,created_at)
+         VALUES(?1,?2,CASE WHEN ?2='client' THEN lower(hex(randomblob(16))) END,?3,?4)
+         RETURNING id",
+        params![secret_hash(&token), scope, name, now()],
+        |row| row.get(0),
     )?;
-    Ok(token)
+    Ok((token, id))
 }
 
 pub fn revoke_client_token(db: &Path, token: &str) -> Result<()> {
     let n = initialize_db(db)?.execute(
-        "UPDATE clients SET revoked=1 WHERE token_hash=?1",
+        "UPDATE clients SET revision=revision+(revoked=0),revoked=1 WHERE token_hash=?1",
         [secret_hash(token)],
     )?;
     if n == 0 {
@@ -530,7 +558,6 @@ struct NodeSnapshot {
     server_time: i64,
     heartbeat_interval_seconds: u64,
     offline_after_seconds: i64,
-    can_manage: bool,
     nodes: Vec<MonitoredNode>,
 }
 
@@ -540,14 +567,13 @@ async fn monitor_nodes(
     headers: HeaderMap,
 ) -> Response<Body> {
     let Some(token) = bearer(&headers).map(str::to_owned) else {
-        return response(StatusCode::UNAUTHORIZED, "missing monitor credential");
+        return response(StatusCode::UNAUTHORIZED, "missing manage credential");
     };
     let inside = state.is_private_client(peer);
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
         let tx = conn.transaction()?;
-        let can_manage = authorize_client(&tx, &token, "manage")?;
-        if !can_manage && !authorize_client(&tx, &token, "monitor")? {
+        if !authorize_client(&tx, &token, "manage")? {
             return Ok(None);
         }
         let server_time = now();
@@ -600,13 +626,12 @@ async fn monitor_nodes(
             server_time,
             heartbeat_interval_seconds: HEARTBEAT_SECONDS,
             offline_after_seconds: OFFLINE_SECONDS,
-            can_manage,
             nodes,
         }))
     })
     .await;
     match result {
-        Ok(None) => response(StatusCode::FORBIDDEN, "invalid monitor credential"),
+        Ok(None) => response(StatusCode::FORBIDDEN, "invalid manage credential"),
         Ok(Some(snapshot)) => Json(snapshot).into_response(),
         Err(error) => database_error(error),
     }
@@ -649,33 +674,200 @@ async fn set_exposure(
 }
 
 #[derive(Serialize)]
-struct CreatedClientToken {
-    token: String,
+struct DashboardClientToken {
+    id: String,
+    name: Option<String>,
+    created_at: Option<i64>,
+    rotated_at: Option<i64>,
+    revoked: bool,
+    revision: i64,
 }
 
-async fn create_dashboard_token(
-    State(state): State<AppState>,
+const TOKEN_FIELDS: &str = "id,name,created_at,rotated_at,revoked,revision";
+
+fn dashboard_token_row(row: &Row<'_>) -> rusqlite::Result<DashboardClientToken> {
+    Ok(DashboardClientToken {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        created_at: row.get(2)?,
+        rotated_at: row.get(3)?,
+        revoked: row.get(4)?,
+        revision: row.get(5)?,
+    })
+}
+
+fn dashboard_token(conn: &Connection, id: &str) -> Result<Option<DashboardClientToken>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {TOKEN_FIELDS} FROM clients WHERE scope='client' AND id=?1"),
+            [id],
+            dashboard_token_row,
+        )
+        .optional()?)
+}
+
+#[derive(Serialize)]
+struct TokenResult {
+    client: DashboardClientToken,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenName {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TokenUpdate {
+    revision: i64,
+    #[serde(flatten)]
+    change: TokenChange,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum TokenChange {
+    Rename { name: String },
+    Revoke,
+    Rotate,
+}
+
+fn valid_token_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control))
+        .then_some(name)
+}
+
+fn invalid_token_name() -> Response<Body> {
+    response(
+        StatusCode::BAD_REQUEST,
+        "name must contain 1 to 80 characters without control characters",
+    )
+}
+
+async fn manage_tokens(
+    state: AppState,
     headers: HeaderMap,
+    behavior: TransactionBehavior,
+    operation: impl FnOnce(&Connection) -> Result<Response<Body>> + Send + 'static,
 ) -> Response<Body> {
     let Some(manager) = bearer(&headers).map(str::to_owned) else {
         return response(StatusCode::UNAUTHORIZED, "missing manage credential");
     };
     let result = run_db(state.db, move |path| {
         let mut conn = open_db(path)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn.transaction_with_behavior(behavior)?;
         if !authorize_client(&tx, &manager, "manage")? {
-            return Ok(None);
+            return Ok(response(StatusCode::FORBIDDEN, "invalid manage credential"));
         }
-        let token = insert_client_token(&tx, "client")?;
+        let result = operation(&tx)?;
         tx.commit()?;
-        Ok(Some(CreatedClientToken { token }))
+        Ok(result)
     })
     .await;
-    match result {
-        Ok(Some(token)) => (StatusCode::CREATED, Json(token)).into_response(),
-        Ok(None) => response(StatusCode::FORBIDDEN, "invalid manage credential"),
-        Err(error) => database_error(error),
-    }
+    result.unwrap_or_else(database_error)
+}
+
+async fn list_dashboard_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    manage_tokens(state, headers, TransactionBehavior::Deferred, |conn| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TOKEN_FIELDS} FROM clients WHERE scope='client'
+             ORDER BY revoked, created_at DESC, id"
+        ))?;
+        let clients = stmt
+            .query_map([], dashboard_token_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Json(clients).into_response())
+    })
+    .await
+}
+
+async fn create_dashboard_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<TokenName>,
+) -> Response<Body> {
+    manage_tokens(
+        state,
+        headers,
+        TransactionBehavior::Immediate,
+        move |conn| {
+            let Some(name) = valid_token_name(&body.name) else {
+                return Ok(invalid_token_name());
+            };
+            let (token, id) = insert_client_token(conn, "client", Some(name))?;
+            let id = id.context("missing new client token ID")?;
+            let client = dashboard_token(conn, &id)?.context("missing new client token record")?;
+            Ok((
+                StatusCode::CREATED,
+                Json(TokenResult {
+                    client,
+                    token: Some(token),
+                }),
+            )
+                .into_response())
+        },
+    )
+    .await
+}
+
+async fn update_dashboard_token(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(body): Json<TokenUpdate>,
+) -> Response<Body> {
+    manage_tokens(
+        state,
+        headers,
+        TransactionBehavior::Immediate,
+        move |conn| {
+            let Some(client) = dashboard_token(conn, &id)? else {
+                return Ok(response(StatusCode::NOT_FOUND, "client token not found"));
+            };
+            let credential_change = !matches!(&body.change, TokenChange::Rename { .. });
+            if client.revision != body.revision || (client.revoked && credential_change) {
+                return Ok(response(
+                    StatusCode::CONFLICT,
+                    "client token changed or was revoked",
+                ));
+            }
+            let token = match body.change {
+                TokenChange::Rename { name } => {
+                    let Some(name) = valid_token_name(&name) else {
+                        return Ok(invalid_token_name());
+                    };
+                    conn.execute(
+                        "UPDATE clients SET name=?2,revision=revision+1 WHERE id=?1",
+                        params![id, name],
+                    )?;
+                    None
+                }
+                TokenChange::Revoke => {
+                    conn.execute(
+                        "UPDATE clients SET revoked=1,revision=revision+1 WHERE id=?1",
+                        [&id],
+                    )?;
+                    None
+                }
+                TokenChange::Rotate => {
+                    let token = random_secret();
+                    conn.execute(
+                        "UPDATE clients SET token_hash=?2,rotated_at=?3,revision=revision+1 WHERE id=?1",
+                        params![id, secret_hash(&token), now()],
+                    )?;
+                    Some(token)
+                }
+            };
+            let client = dashboard_token(conn, &id)?.context("missing updated client token record")?;
+            Ok(Json(TokenResult { client, token }).into_response())
+        },
+    )
+    .await
 }
 
 async fn list_nodes(
@@ -787,7 +979,11 @@ pub async fn serve(
         .route("/admin/dashboard.js", get(crate::dashboard::script))
         .route("/v1/admin/nodes", get(monitor_nodes))
         .route("/v1/admin/nodes/{id}/exposure", patch(set_exposure))
-        .route("/v1/admin/tokens", post(create_dashboard_token))
+        .route(
+            "/v1/admin/tokens",
+            get(list_dashboard_tokens).post(create_dashboard_token),
+        )
+        .route("/v1/admin/tokens/{id}", patch(update_dashboard_token))
         .layer(axum::middleware::map_response(crate::dashboard::headers));
     let app = Router::new()
         .route("/v1/enroll", post(enroll))
@@ -817,38 +1013,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_active_managers_can_create_client_tokens() {
+    async fn client_token_management_migrates_and_rotates_existing_credentials() {
         let db = tempfile::NamedTempFile::new().unwrap();
+        let old_client = random_secret();
+        let old_monitor = random_secret();
+        let conn = open_db(db.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE clients (
+                token_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        for (token, scope) in [(&old_client, "client"), (&old_monitor, "monitor")] {
+            conn.execute(
+                "INSERT INTO clients(token_hash,scope) VALUES(?1,?2)",
+                params![secret_hash(token), scope],
+            )
+            .unwrap();
+        }
         let manage = create_client_token(db.path(), "manage").unwrap();
-        let monitor = create_client_token(db.path(), "monitor").unwrap();
+        assert!(create_client_token(db.path(), "monitor").is_err());
         let state = AppState {
             db: Arc::new(db.path().into()),
             private_client_cidrs: Arc::from([]),
         };
-        let create = |headers| create_dashboard_token(State(state.clone()), headers);
-        assert_eq!(
-            create(HeaderMap::new()).await.status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            create(credentials(&monitor)).await.status(),
-            StatusCode::FORBIDDEN
-        );
-
-        let response = create(credentials(&manage)).await;
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let bytes = axum::body::to_bytes(response.into_body(), 1024)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let token = body["token"].as_str().unwrap();
-        assert!(valid_secret(token));
-        assert_eq!(
-            create(credentials(token)).await.status(),
-            StatusCode::FORBIDDEN
-        );
-
         let peer = ConnectInfo("198.51.100.15:40000".parse().unwrap());
+        let list = |token: &str| list_dashboard_tokens(State(state.clone()), credentials(token));
         let discover = |token: &str| list_nodes(State(state.clone()), peer, credentials(token));
         let issue = |token: &str| {
             grant(
@@ -858,35 +1048,118 @@ mod tests {
                 credentials(token),
             )
         };
-        assert_eq!(discover(token).await.status(), StatusCode::OK);
-        assert_eq!(issue(token).await.status(), StatusCode::NOT_FOUND);
-        let conn = open_db(db.path()).unwrap();
-        for old_scope in ["list", "issue"] {
-            assert!(create_client_token(db.path(), old_scope).is_err());
-            let old_token = insert_client_token(&conn, old_scope).unwrap();
-            assert_eq!(discover(&old_token).await.status(), StatusCode::FORBIDDEN);
-            assert_eq!(issue(&old_token).await.status(), StatusCode::FORBIDDEN);
-        }
-        revoke_client_token(db.path(), token).unwrap();
-        assert_eq!(discover(token).await.status(), StatusCode::FORBIDDEN);
-        assert_eq!(issue(token).await.status(), StatusCode::FORBIDDEN);
-
-        revoke_client_token(db.path(), &manage).unwrap();
         assert_eq!(
-            create(credentials(&manage)).await.status(),
+            monitor_nodes(State(state.clone()), peer, credentials(&old_monitor))
+                .await
+                .status(),
             StatusCode::FORBIDDEN
         );
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM clients", [], |row| row.get(0))
+        assert_eq!(list(&old_monitor).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(list(&old_client).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(discover(&old_client).await.status(), StatusCode::OK);
+
+        let listed = json_body(list(&manage).await).await;
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert!(listed[0]["name"].is_null());
+        assert!(listed[0]["created_at"].is_null());
+        assert_eq!(listed[0]["revision"], 0);
+        assert!(listed[0].get("token").is_none());
+        assert!(listed[0].get("token_hash").is_none());
+        let id = listed[0]["id"].as_str().unwrap();
+        let update = |token: &str, revision, change| {
+            update_dashboard_token(
+                State(state.clone()),
+                AxumPath(id.to_owned()),
+                credentials(token),
+                Json(TokenUpdate { revision, change }),
+            )
+        };
+        assert_eq!(
+            update(&old_client, 0, TokenChange::Rotate).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = update(
+            &manage,
+            0,
+            TokenChange::Rename {
+                name: " 调用方 ".into(),
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let renamed = json_body(response).await;
+        assert_eq!(renamed["client"]["id"], id);
+        assert_eq!(renamed["client"]["name"], "调用方");
+        assert!(renamed.get("token").is_none());
+        assert_eq!(discover(&old_client).await.status(), StatusCode::OK);
+        assert_eq!(
+            update(&manage, 0, TokenChange::Rotate).await.status(),
+            StatusCode::CONFLICT
+        );
+        let response = update(&manage, 1, TokenChange::Rotate).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let rotated = json_body(response).await;
+        let replacement = rotated["token"].as_str().unwrap();
+        assert!(valid_secret(replacement));
+        assert_eq!(rotated["client"]["id"], id);
+        assert_eq!(rotated["client"]["name"], "调用方");
+        assert!(rotated["client"]["rotated_at"].is_i64());
+        assert_eq!(discover(&old_client).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(issue(&old_client).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(discover(replacement).await.status(), StatusCode::OK);
+        assert_eq!(issue(replacement).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            update(&manage, 2, TokenChange::Revoke).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(discover(replacement).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            update(&manage, 3, TokenChange::Rotate).await.status(),
+            StatusCode::CONFLICT
+        );
+
+        let create = |headers, name: &str| {
+            create_dashboard_token(
+                State(state.clone()),
+                headers,
+                Json(TokenName { name: name.into() }),
+            )
+        };
+        assert_eq!(
+            create(HeaderMap::new(), "service").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            create(credentials(&old_monitor), "service").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            create(credentials(&manage), " ").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = create(credentials(&manage), "service").await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created = json_body(response).await;
+        let created_token = created["token"].as_str().unwrap();
+        assert!(valid_secret(created_token));
+        assert!(created["client"]["created_at"].is_i64());
+        assert_eq!(created["client"]["name"], "service");
+
+        revoke_client_token(db.path(), &manage).unwrap();
+        assert_eq!(list(&manage).await.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn json_body(response: Response<Body>) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
             .unwrap();
-        assert_eq!(count, 5);
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[tokio::test]
     async fn discovery_and_grants_follow_the_tcp_peer_and_active_listeners() {
         let db = tempfile::NamedTempFile::new().unwrap();
         let invitation = invite(db.path(), "edge").unwrap();
-        let monitor = create_client_token(db.path(), "monitor").unwrap();
         let manage = create_client_token(db.path(), "manage").unwrap();
         let client = create_client_token(db.path(), "client").unwrap();
         let node_token = random_secret();
@@ -982,7 +1255,7 @@ mod tests {
                 }),
             )
         };
-        assert_eq!(turn_off(&monitor).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(turn_off(&client).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(turn_off(&manage).await.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             report(true, Some(true)).await.headers()[EXPOSURE_HEADER],
@@ -1006,13 +1279,13 @@ mod tests {
         };
         assert_eq!(issue_for(outside).await.status(), StatusCode::NOT_FOUND);
         assert_eq!(issue_for(inside).await.status(), StatusCode::OK);
-        let public_view = monitor_nodes(State(state.clone()), outside, credentials(&monitor)).await;
+        let public_view = monitor_nodes(State(state.clone()), outside, credentials(&manage)).await;
         let body = axum::body::to_bytes(public_view.into_body(), 4096)
             .await
             .unwrap();
         let snapshot: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(snapshot["nodes"][0]["client_address"].is_null());
-        let response = monitor_nodes(State(state.clone()), inside, credentials(&monitor)).await;
+        let response = monitor_nodes(State(state.clone()), inside, credentials(&manage)).await;
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
@@ -1067,7 +1340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn monitoring_migrates_existing_nodes_and_requires_its_own_token() {
+    async fn monitoring_migrates_existing_nodes_and_requires_a_manage_token() {
         let db = tempfile::NamedTempFile::new().unwrap();
         let node_token = random_secret();
         let conn = open_db(db.path()).unwrap();
@@ -1086,7 +1359,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let monitor_token = create_client_token(db.path(), "monitor").unwrap();
+        let manage_token = create_client_token(db.path(), "manage").unwrap();
         let client_token = create_client_token(db.path(), "client").unwrap();
         set_node_ips(
             db.path(),
@@ -1113,7 +1386,7 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            list_nodes(State(state.clone()), peer, credentials(&monitor_token))
+            list_nodes(State(state.clone()), peer, credentials(&manage_token))
                 .await
                 .status(),
             StatusCode::FORBIDDEN
@@ -1131,7 +1404,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let response = monitor_nodes(State(state.clone()), peer, credentials(&monitor_token)).await;
+        let response = monitor_nodes(State(state.clone()), peer, credentials(&manage_token)).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 4096)
             .await
@@ -1180,9 +1453,9 @@ mod tests {
             2
         );
 
-        revoke_client_token(db.path(), &monitor_token).unwrap();
+        revoke_client_token(db.path(), &manage_token).unwrap();
         assert_eq!(
-            monitor_nodes(State(state), peer, credentials(&monitor_token))
+            monitor_nodes(State(state), peer, credentials(&manage_token))
                 .await
                 .status(),
             StatusCode::FORBIDDEN

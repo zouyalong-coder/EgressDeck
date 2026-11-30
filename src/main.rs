@@ -75,7 +75,7 @@ enum ServerCommand {
         #[arg(long, value_name = "HOST:PORT")]
         advertise: String,
     },
-    /// Create a bearer token for client access, monitoring, or management.
+    /// Create a bearer token for client access or management.
     Token {
         #[arg(value_enum)]
         scope: Scope,
@@ -104,7 +104,6 @@ enum ServerCommand {
 #[derive(Clone, ValueEnum)]
 enum Scope {
     Client,
-    Monitor,
     Manage,
 }
 
@@ -242,7 +241,6 @@ async fn main() -> Result<()> {
             ServerCommand::Token { scope } => {
                 let scope = match scope {
                     Scope::Client => "client",
-                    Scope::Monitor => "monitor",
                     Scope::Manage => "manage",
                 };
                 println!("{}", control::create_client_token(&db, scope)?);

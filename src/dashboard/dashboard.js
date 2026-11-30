@@ -10,11 +10,13 @@ const number = new Intl.NumberFormat("zh-CN");
 const trafficNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const pollMs = 5000;
 const accessGuide = element("access-guide");
-const generateTokenButton = element("generate-client-token");
+const clientTokensDialog = element("client-tokens");
 let token = "";
 let snapshot = null;
 let request = null;
 let tokenRequest = null;
+let clientTokens = null;
+let shownClient = null;
 const exposureChanges = new Set();
 
 function notice(id, text) {
@@ -79,16 +81,14 @@ function exposureCell(row, node) {
   const label = node.status === "offline" ? "待节点确认" :
     changing ? "切换中" : exposure.public_enabled ? "开启" : "已关闭";
   const cell = addCell(row, label);
-  if (snapshot.can_manage) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "exposure-action";
-    button.textContent = exposure.public_enabled ? "关闭公网" : "开启公网";
-    button.setAttribute("aria-label", `${node.id} ${button.textContent}`);
-    button.disabled = exposureChanges.has(node.id);
-    button.addEventListener("click", () => setExposure(node, button));
-    cell.append(button);
-  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "exposure-action";
+  button.textContent = exposure.public_enabled ? "关闭公网" : "开启公网";
+  button.setAttribute("aria-label", `${node.id} ${button.textContent}`);
+  button.disabled = exposureChanges.has(node.id);
+  button.addEventListener("click", () => setExposure(node, button));
+  cell.append(button);
 }
 
 async function setExposure(node, button) {
@@ -232,8 +232,6 @@ function renderPythonGuide() {
 }
 
 function renderAccessGuide() {
-  element("client-token-tools").hidden = !snapshot.can_manage;
-  element("access-token-hint").hidden = snapshot.can_manage;
   const selector = element("access-node");
   const pythonNode = element("access-python-node");
   const nodes = snapshot.nodes.filter((node) => node.client_address);
@@ -271,52 +269,169 @@ function renderAccessGuide() {
   ].join("\n"));
 }
 
-async function generateClientToken() {
-  if (!accessGuide.open || !snapshot?.can_manage || tokenRequest) return;
+function tokenRow(client) {
+  const row = document.createElement("li");
+  row.dataset.clientId = client.id;
+  const label = client.name ?? "未命名令牌";
+  const form = document.createElement("form");
+  form.className = "token-form";
+  form.autocomplete = "off";
+
+  const name = document.createElement("input");
+  name.required = true;
+  name.maxLength = 80;
+  name.value = client.name ?? "";
+  name.placeholder = "未命名令牌";
+  name.setAttribute("aria-label", `${label}的名称`);
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.textContent = "保存名称";
+  form.append(name, save);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = name.value.trim();
+    if (!value || value === client.name) return;
+    updateClientToken(client, { action: "rename", name: value }, "已保存名称。");
+  });
+
+  if (!client.revoked) {
+    const actions = [
+      ["rotate", "轮换", "轮换后旧令牌立即失效。请把新令牌更新到调用方。", "已轮换令牌，请复制新令牌。"],
+      ["revoke", "吊销", "吊销后该令牌立即失效。", "已吊销令牌。"],
+    ];
+    for (const [action, title, confirmation, success] of actions) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = title;
+      button.setAttribute("aria-label", `${title}${label}`);
+      button.addEventListener("click", () => {
+        if (window.confirm(`${title}「${label}」？${confirmation}`)) {
+          updateClientToken(client, { action }, success);
+        }
+      });
+      form.append(button);
+    }
+  }
+
+  const details = document.createElement("p");
+  details.className = "guide-help";
+  const parts = [client.revoked ? "已吊销" : "有效", `编号 ${client.id.slice(0, 8)}`];
+  if (client.created_at != null) parts.push(`签发于 ${timestamp.format(client.created_at * 1000)}`);
+  if (client.rotated_at != null) parts.push(`轮换于 ${timestamp.format(client.rotated_at * 1000)}`);
+  details.textContent = parts.join(" · ");
+  row.append(form, details);
+  return row;
+}
+
+function renderClientTokens() {
+  const ordered = [...clientTokens].sort((a, b) =>
+    Number(a.revoked) - Number(b.revoked) ||
+    (b.created_at ?? 0) - (a.created_at ?? 0) ||
+    a.id.localeCompare(b.id));
+  element("client-token-list").replaceChildren(...ordered.map(tokenRow));
+}
+
+function showClientSecret(client = null, secret = "") {
+  shownClient = client;
+  element("client-token-result").hidden = !secret;
+  setGuideText("client-token-value", secret);
+  setGuideText("client-token-result-title", client ? `${client.name ?? "未命名令牌"}的新令牌` : "");
+}
+
+function setTokenControls() {
+  element("client-token-controls").disabled = Boolean(tokenRequest) || clientTokens === null;
+  element("reload-client-tokens").disabled = Boolean(tokenRequest);
+}
+
+async function clientTokenApi(path, method, body, success) {
+  if (!clientTokensDialog.open || !token || tokenRequest) return;
   const controller = new AbortController();
   tokenRequest = controller;
+  let focusTarget;
   const timer = setTimeout(() => controller.abort(), 8000);
-  generateTokenButton.disabled = true;
-  notice("copy-status", "正在生成客户端令牌…");
+  setTokenControls();
+  notice("client-token-status", method === "GET" ? "正在读取令牌列表…" : "正在保存…");
   try {
-    const response = await fetch("/v1/admin/tokens", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${token}` },
+    const response = await fetch(path, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
       credentials: "omit",
       cache: "no-store",
       redirect: "error",
       signal: controller.signal,
     });
-    if (tokenRequest !== controller || !accessGuide.open) return;
+    if (tokenRequest !== controller || !clientTokensDialog.open) return;
     if (response.status === 401 || response.status === 403) {
       signOut("管理令牌无效或已撤销，请重新登录。");
       return;
     }
-    if (!response.ok) throw new Error("Token creation failed");
+    if (response.status === 409 || response.status === 404) {
+      notice("client-token-status", "令牌状态有变化，请刷新列表后重试。");
+      return;
+    }
+    if (response.status === 400) {
+      notice("client-token-status", "请输入 1 至 80 个字符的名称。");
+      return;
+    }
+    if (!response.ok) throw new Error("Client token request failed");
     const data = await response.json();
-    if (tokenRequest !== controller || !accessGuide.open) return;
-    setGuideText("client-token-value", data.token);
-    element("client-token-result").hidden = false;
-    notice("copy-status", "已生成客户端令牌。");
+    if (tokenRequest !== controller || !clientTokensDialog.open) return;
+
+    if (method === "GET") {
+      clientTokens = data;
+      if (shownClient && !data.some((client) =>
+        client.id === shownClient.id && client.revision === shownClient.revision)) showClientSecret();
+      notice("client-token-status", data.length ? "" : "暂无客户端令牌。");
+    } else {
+      const client = data.client;
+      clientTokens = [...clientTokens.filter(({ id }) => id !== client.id), client];
+      if (method === "POST") element("create-client-token").reset();
+      if (data.token) {
+        showClientSecret(client, data.token);
+        focusTarget = element("client-token-value").parentElement;
+      } else if (shownClient?.id === client.id) {
+        showClientSecret(client.revoked ? null : client,
+          client.revoked ? "" : element("client-token-value").textContent);
+      }
+      notice("client-token-status", success);
+    }
+    renderClientTokens();
+    if (method === "PATCH" && !data.token) {
+      focusTarget = element("client-token-list").querySelector(`[data-client-id="${CSS.escape(data.client.id)}"] input`);
+    }
   } catch {
-    if (tokenRequest === controller && accessGuide.open) {
-      notice("copy-status", "未能获取客户端令牌，请检查管理服务连接。");
+    if (tokenRequest === controller && clientTokensDialog.open) {
+      notice("client-token-status", "未能确认操作结果，请检查连接并刷新列表。");
     }
   } finally {
     clearTimeout(timer);
     if (tokenRequest === controller) {
       tokenRequest = null;
-      generateTokenButton.disabled = false;
+      setTokenControls();
+      focusTarget?.focus();
     }
   }
 }
 
-function clearClientToken() {
+function loadClientTokens() {
+  return clientTokenApi("/v1/admin/tokens", "GET");
+}
+
+function updateClientToken(client, change, success) {
+  return clientTokenApi(`/v1/admin/tokens/${encodeURIComponent(client.id)}`, "PATCH",
+    { ...change, revision: client.revision }, success);
+}
+
+function clearClientTokens() {
   tokenRequest?.abort();
   tokenRequest = null;
-  generateTokenButton.disabled = false;
-  element("client-token-result").hidden = true;
-  setGuideText("client-token-value", "");
+  clientTokens = null;
+  showClientSecret();
+  setTokenControls();
+  element("client-token-list").replaceChildren();
+  element("create-client-token").reset();
+  notice("client-token-status", "");
 }
 
 function renderSnapshot() {
@@ -336,7 +451,8 @@ function signOut(message = "") {
   token = "";
   snapshot = null;
   accessGuide.close();
-  clearClientToken();
+  clientTokensDialog.close();
+  clearClientTokens();
   request?.abort();
   request = null;
   element("node-rows").replaceChildren();
@@ -373,7 +489,7 @@ async function refresh() {
     });
     if (request !== controller) return;
     if (response.status === 401 || response.status === 403) {
-      signOut("监控令牌无效或已撤销，请输入有效令牌。");
+      signOut("管理令牌无效或已撤销，请输入有效的管理令牌。");
       return;
     }
     if (!response.ok) throw new Error("Node snapshot request failed");
@@ -408,7 +524,7 @@ element("login").addEventListener("submit", (event) => {
   const input = element("token");
   const candidate = input.value.trim();
   if (!/^[A-Za-z0-9_-]{43}$/.test(candidate)) {
-    notice("login-error", "请输入完整的监控令牌。");
+    notice("login-error", "请输入完整的管理令牌。");
     return;
   }
   token = candidate;
@@ -421,18 +537,36 @@ element("time-zone").textContent = timestamp.resolvedOptions().timeZone;
 element("search").addEventListener("input", renderRows);
 element("status-filter").addEventListener("change", renderRows);
 element("open-access-guide").addEventListener("click", () => {
-  clearClientToken();
   renderAccessGuide();
   accessGuide.showModal();
 });
 element("close-access-guide").addEventListener("click", () => accessGuide.close());
 accessGuide.addEventListener("close", () => {
   if (accessGuide.open) return;
-  clearClientToken();
   notice("copy-status", "");
   if (snapshot) element("open-access-guide").focus();
 });
-generateTokenButton.addEventListener("click", generateClientToken);
+element("open-client-tokens").addEventListener("click", () => {
+  clearClientTokens();
+  clientTokensDialog.showModal();
+  loadClientTokens();
+});
+element("close-client-tokens").addEventListener("click", () => clientTokensDialog.close());
+clientTokensDialog.addEventListener("close", () => {
+  if (clientTokensDialog.open) return;
+  clearClientTokens();
+  if (snapshot) element("open-client-tokens").focus();
+});
+element("reload-client-tokens").addEventListener("click", loadClientTokens);
+element("create-client-token").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const name = element("new-token-name").value.trim();
+  if (!name) {
+    notice("client-token-status", "请输入令牌名称。");
+    return;
+  }
+  clientTokenApi("/v1/admin/tokens", "POST", { name }, "已签发令牌，请复制。");
+});
 element("access-node").addEventListener("change", () => {
   notice("copy-status", "");
   renderAccessGuide();
@@ -447,15 +581,17 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const code = element(button.dataset.copy);
     const content = code.textContent;
+    const dialog = button.closest("dialog");
+    const status = dialog === clientTokensDialog ? "client-token-status" : "copy-status";
     try {
       await navigator.clipboard.writeText(content);
-      if (accessGuide.open && code.textContent === content) {
-        notice("copy-status", "已复制" + button.dataset.label + "。");
+      if (dialog.open && code.textContent === content) {
+        notice(status, "已复制" + button.dataset.label + "。");
       }
     } catch {
-      if (!accessGuide.open || code.textContent !== content) return;
+      if (!dialog.open || code.textContent !== content) return;
       window.getSelection()?.selectAllChildren(code);
-      notice("copy-status", "剪贴板不可用，已选中文字，可手动复制。");
+      notice(status, "剪贴板不可用，已选中文字，可手动复制。");
     }
   });
 }

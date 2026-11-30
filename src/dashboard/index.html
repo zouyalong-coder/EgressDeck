@@ -20,12 +20,12 @@
       <h1 id="login-title">节点监控</h1>
       <p>使用管理服务签发的令牌登录。</p>
       <form id="login" autocomplete="off">
-        <label for="token">监控或管理令牌</label>
+        <label for="token">管理令牌</label>
         <input id="token" type="password" required maxlength="128" spellcheck="false" autocomplete="off">
         <button id="sign-in" type="submit">查看节点</button>
       </form>
       <p id="login-error" class="notice" role="alert" hidden></p>
-      <p class="login-hint">在管理服务器运行 <code>egressdeck server token monitor</code> 生成令牌。登录后可查看本部署的接入命令。</p>
+      <p class="login-hint">在管理服务器运行 <code>egressdeck server token manage</code> 签发管理令牌。</p>
       <noscript><p>请启用 JavaScript 以查看节点。</p></noscript>
     </section>
 
@@ -36,6 +36,7 @@
           <p class="server-clock">管理服务时间 <time id="server-time"></time> <span id="time-zone"></span></p>
         </div>
         <div class="page-actions">
+          <button id="open-client-tokens" type="button" aria-haspopup="dialog">客户端令牌</button>
           <button id="open-access-guide" type="button" aria-haspopup="dialog">客户端接入</button>
           <button id="refresh" class="secondary" type="button">立即刷新</button>
         </div>
@@ -84,6 +85,33 @@
       <p id="metric-note" class="footnote">连接和流量仅统计成功建立的代理会话。累计值在重启后继续计数。</p>
       <p id="schedule" class="footnote"></p>
 
+      <dialog id="client-tokens" class="access-guide" aria-labelledby="client-tokens-title">
+        <header class="access-header">
+          <h2 id="client-tokens-title">客户端令牌</h2>
+          <button id="close-client-tokens" type="button" autofocus>关闭</button>
+        </header>
+        <div class="access-content">
+          <p class="guide-help">每个调用方可复用自己的令牌。新令牌仅在签发或轮换时显示，请及时复制。</p>
+          <p id="client-token-status" class="guide-help" role="status"></p>
+          <div id="client-token-result" class="snippet" hidden>
+            <div class="snippet-toolbar">
+              <h3 id="client-token-result-title">新令牌</h3>
+              <button type="button" data-copy="client-token-value" data-label="客户端令牌" aria-label="复制客户端令牌">复制</button>
+            </div>
+            <pre tabindex="0" aria-label="客户端令牌"><code id="client-token-value"></code></pre>
+          </div>
+          <button id="reload-client-tokens" type="button">刷新列表</button>
+          <fieldset id="client-token-controls" disabled>
+            <ul id="client-token-list" aria-label="已签发令牌"></ul>
+            <form id="create-client-token" class="token-form" autocomplete="off">
+              <label for="new-token-name">新令牌名称</label>
+              <input id="new-token-name" required maxlength="80" placeholder="例如 订单服务">
+              <button type="submit">签发令牌</button>
+            </form>
+          </fieldset>
+        </div>
+      </dialog>
+
       <dialog id="access-guide" class="access-guide" aria-labelledby="access-title">
         <header class="access-header">
           <div>
@@ -94,20 +122,7 @@
         </header>
         <div class="access-content">
           <p class="guide-help">管理服务 <code id="access-origin"></code>。调用方需能访问管理服务和所选节点的代理入口。</p>
-          <p class="guide-help">同一枚客户端令牌可用于查询可用节点和申请短期代理凭证。</p>
-          <p id="access-token-hint" class="guide-help">请向部署方领取客户端令牌。</p>
-          <section id="client-token-tools" aria-labelledby="client-token-title" hidden>
-            <h3 id="client-token-title">生成客户端令牌</h3>
-            <p class="guide-help">每次生成都会新增一枚令牌。请在关闭窗口前复制。</p>
-            <button id="generate-client-token" type="button">生成令牌</button>
-            <div id="client-token-result" class="snippet" hidden>
-              <div class="snippet-toolbar">
-                <h4>客户端令牌</h4>
-                <button type="button" data-copy="client-token-value" data-label="客户端令牌" aria-label="复制客户端令牌">复制</button>
-              </div>
-              <pre tabindex="0" aria-label="客户端令牌"><code id="client-token-value"></code></pre>
-            </div>
-          </section>
+          <p class="guide-help">在节点总览的「客户端令牌」签发和管理令牌。同一枚客户端令牌可查询可用节点和申请短期代理凭证。</p>
 
           <div class="snippet">
             <div class="snippet-toolbar">

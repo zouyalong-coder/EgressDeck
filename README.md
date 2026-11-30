@@ -78,13 +78,13 @@ egressdeck agent run --state-dir "$HOME/.egressdeck/east"
 
 ### 4. 打开管理页并检查节点
 
-在管理服务器上用同一个数据库签发监控令牌。
+在管理服务器上用同一个数据库签发管理令牌。
 
 ```sh
-egressdeck server token monitor
+egressdeck server token manage
 ```
 
-在信任管理服务证书的浏览器中打开 `https://pool.example.com:8443/admin`，输入令牌。确认节点显示「可用」，然后点击顶部「客户端接入」。选中可用节点可查看当前代理入口并复制 CLI 或 HTTPS API 示例。Python SDK 区块默认显示随机选取的示例，也可切换到轮询或指定节点，再复制对应代码。
+在信任管理服务证书的浏览器中打开 `https://pool.example.com:8443/admin`，输入管理令牌。顶部「客户端令牌」用于管理调用方凭据。「客户端接入」提供 CLI、HTTPS API 和 Python SDK 示例。选中可用节点可查看当前代理入口。
 
 可在管理服务器上填写节点列表的公网和内网 IP。先将 `NODE_PUBLIC_IP` 和 `NODE_PRIVATE_IP` 设为这台节点的实际地址。只有其中一种 IP 时可省略另一项。
 
@@ -138,7 +138,9 @@ WantedBy=multi-user.target
 
 ## 客户端接入
 
-用 `manage` 令牌登录 `/admin`，打开「客户端接入」，生成并复制客户端令牌。令牌明文在当前窗口显示，关闭后即清除。同一枚 `client` 令牌可发现可用节点和申请短期代理凭证。升级后旧 `list` 和 `issue` 令牌失效，请重新签发并更新客户端配置。
+用 `manage` 令牌登录 `/admin`，打开顶部「客户端令牌」。列表显示已有令牌的名称、状态和可用的签发、轮换时间。旧记录会标为未命名，可以在列表中补填名称。一个调用方可长期复用同一枚 `client` 令牌，用于发现可用节点和申请短期代理凭证。
+
+签发或轮换时请复制明文并保存到调用方的密钥管理系统。服务端只保存哈希，关闭窗口后无法再次查看明文。重命名保持令牌可用。轮换保留原记录和名称，旧令牌立即失效，请及时更新调用方配置。吊销会立即停止该令牌的查询和签发权限。已经签出的短期代理凭证按各自的有效期失效。
 
 也可以在管理服务器上使用服务的同一个数据库签发令牌。
 
@@ -220,7 +222,7 @@ curl -fsS -X POST -H "Authorization: Bearer $EGRESSDECK_CLIENT_TOKEN" \
 
 GOST 节点报告当前连接数、累计连接数、累计上传下载和最近 5 分钟上传下载。统计以成功建立的代理会话为准。节点将收到的会话统计写入状态目录的 `traffic.sqlite`，重启后继续计数。升级时先更新管理服务，旧版最后一次保存的累计值会接续到新统计。节点离线或撤销后，管理页可查看最后保存的累计值及采样时间。
 
-监控集成可用 `monitor` 令牌请求 `GET /v1/admin/nodes`。`server_time`、`last_seen_at` 和 `connections.sampled_at` 使用 Unix 秒。累计字节见 `connections.upload_bytes` 和 `connections.download_bytes`，最近 5 分钟字节见 `connections.recent_traffic`。
+管理页登录和 `GET /v1/admin/nodes` 均使用 `manage` 令牌。旧 `monitor` 令牌升级后会被拒绝。`server_time`、`last_seen_at` 和 `connections.sampled_at` 使用 Unix 秒。累计字节见 `connections.upload_bytes` 和 `connections.download_bytes`，最近 5 分钟字节见 `connections.recent_traffic`。
 
 ### 吊销、更换地址与备份
 
